@@ -278,15 +278,15 @@ final class DiagnosticsController {
 			case 'python_version':
 				return __( 'Upgrade the Python interpreter used by the sidecar service to 3.11 or newer, then restart it.', 'scriptorium-ai-provider-for-codex' );
 			case 'codex_cli':
-				return __( 'Install the Codex CLI and point CODEX_BIN at it in the sidecar environment, then restart the sidecar.', 'scriptorium-ai-provider-for-codex' );
+				return __( 'Install the latest stable Codex CLI and point CODEX_BIN at it in the sidecar environment, then restart the sidecar.', 'scriptorium-ai-provider-for-codex' );
 			case 'storage_root':
 				return __( 'Make the storage root writable by the sidecar service user (check CODEX_WP_STORAGE_ROOT ownership and permissions).', 'scriptorium-ai-provider-for-codex' );
 			case 'app_server':
 				return __( 'The Codex CLI could not start its app-server. Verify the codex binary runs, then review the sidecar logs, e.g. "journalctl -u codex-wp-sidecar -e".', 'scriptorium-ai-provider-for-codex' );
 			case 'codex_version':
-				return __( 'Install the Codex CLI release this plugin version was qualified against, or re-run the compatibility smoke test from the plugin source repository for the installed release before relying on it.', 'scriptorium-ai-provider-for-codex' );
+				return __( 'Verify the latest stable CLI with the Codex suite in the plugin source repository. Compare its version and checksums with the executable selected by CODEX_BIN.', 'scriptorium-ai-provider-for-codex' );
 			case 'generation_policy':
-				return __( 'The installed Codex CLI did not confirm the sidecar\'s generation restrictions. Stop using the provider until the Codex version matches the qualified release, then restart the sidecar and run the check again.', 'scriptorium-ai-provider-for-codex' );
+				return __( 'The installed Codex CLI did not confirm the sidecar\'s generation restrictions. Check the latest stable CLI and its configuration using the offline tool probe. Resume generation only after the policy check passes.', 'scriptorium-ai-provider-for-codex' );
 			case 'user_config_overrides':
 				return __( 'Per-user Codex directories should contain only auth and runtime state. Review and remove the listed files: Codex applies them to that user\'s requests, and MCP servers or hooks defined there run as host processes.', 'scriptorium-ai-provider-for-codex' );
 			default:

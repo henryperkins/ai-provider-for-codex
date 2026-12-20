@@ -26,8 +26,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        wordpress: ['7.0', '7.1']
+        wordpress: ['7.0', '7.1', '7.2']
         php: ['7.4', '8.3']
+        include:
+          - wordpress: '7.2'
+            php: '8.4'
     services:
       mysql:
         image: mysql:8.4@sha256:85b9bf2e29cf836ecb8c2a15a935d4ba0c606631dff1dd79531a11983c638f2a
@@ -104,9 +107,9 @@ jobs:
           retention-days: 30
 
   codex:
-    name: Codex 0.162.1 compatibility (no login or generation)
+    name: Latest stable Codex and 0.179.0 reference (offline fixtures)
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -121,22 +124,24 @@ jobs:
       - name: Install exact Codex release
         run: |
           mkdir -p "$RUNNER_TEMP/codex" "$EVIDENCE_PATH"
-          curl --fail --silent --show-error --location --retry 3 https://github.com/openai/codex/releases/download/rust-v0.162.1/codex-x86_64-unknown-linux-musl.tar.gz --output "$RUNNER_TEMP/codex/codex.tar.gz"
-          printf '%s  %s\n' 86f268d81b898f3e144c5ecff2ad2fda2c5802e042d6195b72538fe0fa125057 "$RUNNER_TEMP/codex/codex.tar.gz" | sha256sum --check
+          curl --fail --silent --show-error --location --retry 3 https://github.com/openai/codex/releases/download/rust-v0.179.0/codex-x86_64-unknown-linux-musl.tar.gz --output "$RUNNER_TEMP/codex/codex.tar.gz"
+          printf '%s  %s\n' 8b465d21c85547983e2b4c789f5c05075b746fcff7cd67455b65481c78c93e74 "$RUNNER_TEMP/codex/codex.tar.gz" | sha256sum --check
           tar -xzf "$RUNNER_TEMP/codex/codex.tar.gz" -C "$RUNNER_TEMP/codex"
           {
             git rev-parse HEAD
             "$CODEX_BIN" --version
             python3 --version
           } | tee "$EVIDENCE_PATH/environment.txt"
-          printf 'Tested revision: `%s`\n\nCodex: `0.162.1`. This job does not log in or generate content.\n' "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
+          printf 'Tested revision: `%s`\n\nCodex: `0.179.0`. This job does not log in or generate content.\n' "$(git rev-parse HEAD)" >> "$GITHUB_STEP_SUMMARY"
       - name: Real app-server compatibility smoke test
-        run: python3 sidecar/scripts/test-codex-compatibility.py --version 0.162.1 2>&1 | tee "$EVIDENCE_PATH/codex-compatibility.log"
+        run: python3 sidecar/scripts/test-codex-compatibility.py --version 0.179.0 2>&1 | tee "$EVIDENCE_PATH/codex-compatibility.log"
+      - name: Resolve latest stable Codex and check its offline tool and image behavior
+        run: python3 -B scripts/qualification/run.py --suite codex --out "$EVIDENCE_PATH/latest"
       - name: Save compatibility evidence
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: codex-0.162.1-${{ github.sha }}
+          name: codex-latest-and-reference-${{ github.sha }}
           path: ${{ runner.temp }}/verification-evidence
           if-no-files-found: warn
           retention-days: 30

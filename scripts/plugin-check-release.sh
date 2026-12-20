@@ -21,7 +21,7 @@ if [[ -z "${WP_PATH:-}" ]]; then
 	exit 1
 fi
 
-EXCLUDE_DIRECTORIES="docs,scripts,sidecar/scripts"
+EXCLUDE_DIRECTORIES=".github,docs,scripts,sidecar/scripts"
 EXCLUDE_FILES=".gitignore,IDEATION-ARTIFACT.md,leadership-lesson-side-convo.md,plato-leadership-lesson.md,.distignore,CLAUDE.md,phpstan-stubs.php,LOCAL-SIDECAR-SPEC.md,PLUGIN-SUBMISSION-READINESS-CHECKLIST.md,README.md,codex-app.err,composer.json,composer.lock,package.json,package-lock.json,phpstan.neon,phpstan-baseline.neon"
 
 if ! command -v wp >/dev/null 2>&1; then

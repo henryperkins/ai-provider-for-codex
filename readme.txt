@@ -2,7 +2,7 @@
 Contributors: htperkins
 Tags: ai, codex, wordpress-ai-client
 Requires at least: 7.0
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 7.4
 Stable tag: 2.1.4
 License: GPL-2.0-or-later
@@ -14,7 +14,9 @@ Local-runtime Codex provider for the WordPress AI Client.
 
 Scriptorium AI Provider for Codex adds a `codex` provider to the WordPress AI Client and sends text-generation and capability-gated text-to-image requests through a localhost runtime that runs on the same host as WordPress.
 
-Image generation is exposed as a separate `codex-image` model only after a connected user's local Codex runtime reports image-generation support. Reference-image editing, masks, variations, and other vision workflows remain out of scope.
+Text models accept image inputs for tasks such as alt text. The separate `codex-image` model becomes available only when the connected user's runtime reports image-generation support. It generates images from text. It does not edit reference images or support masks or variations.
+
+With WordPress AI 1.6, use a connector that supports the requested capability for text to speech, embeddings and AI Workspace chat. General chat requires an output-token limit and site chat requires function calling. This provider offers neither option. Content Classification can use its language-model method with Codex.
 
 This plugin is intended for self-managed environments that can run a local service. It is not intended for shared hosting or managed hosts that cannot run background processes.
 
@@ -36,7 +38,7 @@ Runtime requirements:
 * WordPress 7.0 or newer with AI Client SDK 1.0 or newer. If the standalone WordPress AI plugin provides the client, WordPress AI plugin 1.0 or newer is also required.
 * PHP 7.4 or newer
 * Python 3.11 or newer on the same host as WordPress
-* the `codex` CLI installed on the same host; this release is qualified against Codex CLI 0.162.1 and can refuse other releases
+* the latest stable `codex` CLI installed on the same host. The sidecar checks its effective generation policy before each turn.
 * permission to run a localhost-only background service or daemon
 * administrator access to configure the bundled sidecar runtime after plugin install
 
@@ -138,7 +140,7 @@ Support is limited to documented, self-managed environments that can run the loc
 * Allow diagnostics 30 seconds so policy failures can be reported after Codex process cleanup; other control requests retain their 20-second timeout.
 * Distinguish proxy, tunnel, and gateway errors from sidecar responses so failed upstream requests no longer pass the sidecar reachability check.
 * Forward CA bundle and proxy variables (HTTP_PROXY, HTTPS_PROXY, ALL_PROXY, NO_PROXY) to Codex; apply the turn timeout as a wall-clock limit.
-* Require the qualified Codex CLI release (0.162.1): other releases can be refused when the app-server launches or when a generation thread starts, and launch errors now include Codex's own error output.
+* The original 2.1.4 release was tested with Codex CLI 0.162.1 and added Codex launch errors to diagnostics.
 * Stop a Codex process that was started for device-code login when the app-server fails to start or the login request fails.
 
 = 2.1.3 =

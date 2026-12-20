@@ -21,9 +21,10 @@ import http.server
 import json
 import os
 import re
-import shutil
 import ssl
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime, timezone
@@ -33,37 +34,19 @@ sys.path.insert(0, "/sidecar/app")
 import main  # noqa: E402
 
 OUT = Path(os.environ.get("PROBE_OUT", "/out"))
-ROOT = Path("/tmp/codex-probe-root")
 MODELS_FILE = Path("/inputs/models.json")
 MODELS = json.loads(MODELS_FILE.read_text(encoding="utf-8"))
 
-# Base tool allowlist observed on Codex 0.162.1 with --disable apps --disable plugins
-# and the sidecar generation thread policy.
-AUDITED_TOOL_ALLOWLIST = frozenset({
-    "request_user_input",
-    "request_user_input_async",
-    "get_goal",
-    "create_goal",
-    "update_goal",
-    "list_mcp_resources",
-    "list_mcp_resource_templates",
-    "read_mcp_resource",
-    "clock.sleep",
-    "functions.exec",
-    "functions.wait",
-    "functions.request_user_input",
-    "functions.request_user_input_async",
-})
+# No goal, messaging, patch or search tools, including nested declarations.
+AUDITED_TOOL_ALLOWLIST = frozenset({"functions.exec", "functions.wait"})
 
 IMAGE_TOOL = "image_gen.imagegen"
 DIRECT_MODEL = "gpt-5.5"
 CODE_MODE_MODEL = "gpt-6-astra"
+CATALOG_MARKER = "Account catalog fixture"
 # Code-mode names are separate from model-facing namespace names. Keep these
 # explicit: accepting functions.exec alone does not constrain what it exposes.
-CODE_MODE_ALLOWLIST = frozenset({
-    "get_goal", "create_goal", "update_goal", "list_mcp_resources",
-    "list_mcp_resource_templates", "read_mcp_resource", "clock__curr_time",
-})
+CODE_MODE_ALLOWLIST = frozenset({"list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"})
 EXPECTED_PATHS = frozenset({
     "/backend-api/codex/models",
     "/backend-api/codex/responses",
@@ -84,6 +67,19 @@ class ObservingSession(main.JsonRpcSession):
 
     def request(self, method, *args, **kwargs):
         result = super().request(method, *args, **kwargs)
+        if method == "config/read" and self._catalog_dir is not None:
+            path = Path(self._catalog_dir.name) / "models.json"
+            models = json.loads(path.read_text())["models"]
+            RPC_LOG.append({
+                "method": method,
+                "catalog_confirmed": result["config"].get("model_catalog_json") == str(path.resolve()),
+                "account_metadata": any(m.get("display_name") == CATALOG_MARKER for m in models),
+                "model_count": len(models),
+                "catalog_restricted": bool(models) and all(
+                    "apply_patch_tool_type" in m and m["apply_patch_tool_type"] is None
+                    and m.get("supports_search_tool") is False and m.get("experimental_supported_tools") == []
+                    for m in models),
+            })
         if method == "thread/start":
             approval, sandbox_type, environments = main.thread_policy_echo(result)
             RPC_LOG.append({"method": method, "approvalPolicy": approval,
@@ -176,6 +172,13 @@ def code_mode_declaration_names(description: str) -> set[str]:
             block,
             flags=re.DOTALL,
         )
+        # 0.177.4 and 0.179.0 advertise this exact freeform declaration.
+        # Identify it so the allowlist rejects it by name without losing the
+        # other observations. No other string signature is recognized.
+        if cleaned.strip() == "declare const tools: { apply_patch(input: string): Promise<unknown>; };":
+            names.add("apply_patch")
+            inspected += 1
+            continue
         declaration = re.fullmatch(
             r"\s*declare\s+const\s+tools\s*:\s*\{\s*([A-Za-z_][A-Za-z0-9_]*)"
             r"\s*\(\s*args\s*:\s*(.*?)\s*\)\s*:\s*Promise\s*<\s*(.*?)\s*>\s*;\s*\}\s*;\s*",
@@ -211,6 +214,7 @@ def model_request_metadata(body: dict) -> dict:
     return {
         "model": body.get("model"),
         "tools": body.get("tools") or [],
+        "explicit_empty_tools": body.get("tools") == [],
         "additional_tools": [item for item in items
                              if isinstance(item, dict) and item.get("type") == "additional_tools"],
         "input_types": [item.get("type") for item in items if isinstance(item, dict)],
@@ -295,22 +299,33 @@ class MockBackend(http.server.BaseHTTPRequestHandler):
         else:
             self._send(404, b'{"detail":"not found"}')
 
+    def completion_items(self) -> list[dict]:
+        # The observational probe only returns text. The separate delivery
+        # fixture exercises the native image handler on a synthetic PNG.
+        return [{
+            "type": "message",
+            "role": "assistant",
+            "id": f"msg_{time.monotonic_ns()}",
+            "content": [{"type": "output_text", "text": "PROBE_TEXT_OK"}],
+        }]
+
     def do_POST(self) -> None:  # noqa: N802
         length = int(self.headers.get("content-length") or 0)
         raw = self.rfile.read(length) if length else b""
         self._record(raw)
         path = self.path.split("?")[0]
-        if path.endswith("/codex/responses"):
+        if path == "/backend-api/codex/analytics-events/events":
+            # Analytics is best effort and the CLI can exit while it is in flight.
+            # Keep the disconnect visible. Never ignore a model transport error.
+            try:
+                self._send(204, b"")
+            except (ssl.SSLEOFError, BrokenPipeError, ConnectionResetError):
+                self.entry.update(status=None, client_closed=True)
+                self.close_connection = True
+                print("Analytics client disconnected before the mock acknowledged its POST.")
+        elif path.endswith("/codex/responses"):
             rid = f"resp_{time.monotonic_ns()}"
-            # A plain message completes every turn without invoking a tool.
-            # Image-thread scenarios observe the offered surface and must reject
-            # this text-only result rather than pretending an image was made.
-            items = [{
-                "type": "message",
-                "role": "assistant",
-                "id": f"msg_{time.monotonic_ns()}",
-                "content": [{"type": "output_text", "text": "PROBE_TEXT_OK"}],
-            }]
+            items = self.completion_items()
             events = [{"type": "response.created", "response": {"id": rid}}]
             events += [{"type": "response.output_item.done", "item": item} for item in items]
             events.append({
@@ -332,10 +347,11 @@ class MockBackend(http.server.BaseHTTPRequestHandler):
             self._send(404, b'{"detail":"not found"}')
 
 
-def prepare_user_home(config_model: str | None = None) -> Path:
-    if ROOT.exists():
-        shutil.rmtree(ROOT)
-    home = ROOT / "users" / "123"
+def prepare_user_home(config_model: str | None = None, user_id: int = 123) -> Path:
+    # Use a fresh directory on the container's private tmpfs. Codex refuses
+    # to create its helper aliases under the system temporary directory.
+    main.STORAGE_ROOT = Path(tempfile.mkdtemp(prefix="codex-probe-", dir="/home/fixture"))
+    home = main.STORAGE_ROOT / "users" / str(user_id)
     home.mkdir(parents=True)
     jwt = synthetic_jwt()
     (home / "auth.json").write_text(
@@ -365,7 +381,7 @@ def prepare_user_home(config_model: str | None = None) -> Path:
 
 def run_scenario(name: str, call, *, config_model: str | None = None) -> dict:
     STATE["scenario"] = name
-    prepare_user_home(config_model)
+    home = prepare_user_home(config_model)
     with LOCK:
         start_req_count = len(STATE["requests"])
     start_rpc_count = len(RPC_LOG)
@@ -411,6 +427,8 @@ def run_scenario(name: str, call, *, config_model: str | None = None) -> dict:
 
     return {
         "scenario": name,
+        "expected_model": config_model,
+        "catalog_removed": not any(home.glob(".wp-models-*")),
         "seconds": elapsed,
         "outcome": outcome,
         "paths": paths,
@@ -431,7 +449,7 @@ def check_scenario(report: dict) -> list[str]:
     name = report["scenario"]
     image = name.startswith("image")
     code_mode = name.endswith("code-mode")
-    expected_model = CODE_MODE_MODEL if code_mode else DIRECT_MODEL
+    expected_model = report.get("expected_model") or (CODE_MODE_MODEL if code_mode else DIRECT_MODEL)
     failures = []
     if image:
         if report["outcome"].get("code") != "image_generation_failed":
@@ -439,14 +457,31 @@ def check_scenario(report: dict) -> list[str]:
     elif not report["outcome"]["ok"]:
         failures.append(f"text generation failed: {report['outcome']}")
     rpc = report["rpc_observations"]
+    catalogs = [note for note in rpc if note.get("method") == "config/read"]
+    if (len(catalogs) != 1 or not all(catalogs[0].get(field) is True for field in
+                                      ("catalog_confirmed", "account_metadata", "catalog_restricted"))
+            or report.get("catalog_removed") is not True):
+        failures.append("restricted account catalog was not confirmed and cleaned up")
     if not any(note.get("method") == "turn/completed" and note.get("turnStatus") == "completed" for note in rpc):
         failures.append("Codex did not report a successfully completed turn")
     policy = [note for note in rpc if note.get("method") == "thread/start"]
     if len(policy) != 1 or policy[0].get("approvalPolicy") != "never" or policy[0].get("sandboxType") != "readOnly" or policy[0].get("environments") != []:
         failures.append("Codex did not echo the generation policy")
-    # A subset check is vacuous if the mock never saw a model request or tools.
-    if report["responses_calls"] != 1 or not report["tools_offered"]:
-        failures.append("expected exactly one model HTTP request with a nonempty tool surface")
+    # A direct text request can now be tool-free. Require explicit wire proof
+    # of an empty array. A missing field, empty capture or bad parse never counts.
+    requests = [row for row in report["backend_requests"] if row["method"] == "POST"
+                and row["path"].split("?")[0] == "/backend-api/codex/responses"]
+    if report["responses_calls"] != 1 or len(requests) != 1 or requests[0].get("status") != 200:
+        failures.append("expected exactly one successful model HTTP request")
+    elif not code_mode and report["tools_offered"] != ([IMAGE_TOOL] if image else []):
+        failures.append("unexpected direct tool surface")
+    elif not report["tools_offered"] and not requests[0].get("model_request_error"):
+        observation = requests[0].get("model_request") or {}
+        if (image or code_mode or observation.get("model") != expected_model
+                or observation.get("explicit_empty_tools") is not True
+                or observation.get("tool_names") != [] or observation.get("additional_tools")
+                or "message" not in observation.get("input_types", [])):
+            failures.append("missing explicit direct text tool surface")
     if report["models_requested"] != [expected_model]:
         failures.append(f"expected model {expected_model}, got {report['models_requested']}")
     disallowed = set(report["tools_offered"]) - (AUDITED_TOOL_ALLOWLIST | ({IMAGE_TOOL} if image else set()))
@@ -480,17 +515,41 @@ def check_scenario(report: dict) -> list[str]:
     return [f"{name}: {failure}" for failure in failures]
 
 
-def main_entry() -> int:
-    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), MockBackend)
+def binary_version(expected: str) -> str:
+    actual = subprocess.check_output(["/codex/codex", "--version"], text=True, timeout=10).strip()
+    if actual != f"codex-cli {expected}":
+        raise ValueError(f"Expected codex-cli {expected}, got {actual}")
+    return actual.removeprefix("codex-cli ")
+
+
+def completion_label(outcome: dict) -> str:
+    if outcome["ok"]:
+        return "Text delivered"
+    if outcome.get("code") == "image_generation_failed":
+        return "Text-only image result rejected"
+    return "Failed"
+
+
+def start_backend(handler=MockBackend):
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain("/tmp/probe-tls/server.crt", "/tmp/probe-tls/server.key")
     server.socket = context.wrap_socket(server.socket, server_side=True)
     STATE["port"] = server.server_address[1]
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+def main_entry() -> int:
+    tested_version = binary_version(os.environ["PROBE_VERSION"])
+    # Distinguish the mock account's metadata from the CLI's bundled fallback.
+    # Keep every tool declaration and model slug from the matching release.
+    by_slug = {m["slug"]: m for m in MODELS["models"]}
+    by_slug[DIRECT_MODEL]["display_name"] = CATALOG_MARKER
+    server = start_backend()
 
     main.CODEX_BIN = "/codex/codex"
     main.JsonRpcSession = ObservingSession
-    main.STORAGE_ROOT = ROOT
     main.REQUEST_TIMEOUT = 30
     main.TURN_TIMEOUT = 60
 
@@ -502,6 +561,16 @@ def main_entry() -> int:
         ("image-code-mode", lambda: state.generate_image(123, {"prompt": "a small red square"}), CODE_MODE_MODEL),
         ("image-direct-tool", lambda: state.generate_image(123, {"prompt": "a small red square"}), DIRECT_MODEL),
     ]
+    if "--all-models" in sys.argv[1:]:
+        for slug, info in by_slug.items():
+            if slug in (DIRECT_MODEL, CODE_MODE_MODEL):
+                continue
+            mode = "code-mode" if info.get("tool_mode") == "code_mode_only" else "direct-tool"
+            scenarios.extend([
+                (f"text-{slug}-{mode}", lambda slug=slug: state.generate_text(
+                    123, {"input": "Say hello.", "model": slug}), slug),
+                (f"image-{slug}-{mode}", lambda: state.generate_image(123, {"prompt": "a small red square"}), slug),
+            ])
 
     reports = []
     failed_assertions = []
@@ -521,25 +590,32 @@ def main_entry() -> int:
     OUT.mkdir(parents=True, exist_ok=True)
     evidence = {
         "ok": not failed_assertions,
-        "codex_version": main.QUALIFIED_CODEX_VERSION,
+        "codex_version": tested_version,
+        "qualified_codex_version": main.QUALIFIED_CODEX_VERSION,
         "sidecar_version": main._server_identity()["version"],
         "sidecar_sha256": hashlib.sha256(Path(main.__file__).read_bytes()).hexdigest(),
         "probe_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
         "models_sha256": hashlib.sha256(MODELS_FILE.read_bytes()).hexdigest(),
         "container_image": os.environ.get("PROBE_IMAGE_ID"),
-        "launch_command": main.codex_app_server_command(),
+        "launch_command": [*main.codex_app_server_command(), "--config", "model_catalog_json=<private-file>"],
+        "fixture": "The mock account changes only the display name of " + DIRECT_MODEL,
         "scenarios": reports,
         "failures": failed_assertions,
     }
     (OUT / "probe-report.json").write_text(json.dumps(evidence, indent=2), encoding="utf-8")
-    summary = ["| Scenario | Model | Completion handling | Tools | Nested tools | Model HTTP calls | Refused model WS upgrades |",
+    verdict = "FAILED" if failed_assertions else "PASSED"
+    summary = [f"# Codex {tested_version} — {verdict}", "",
+               f"Qualified version: {main.QUALIFIED_CODEX_VERSION}. No model-supplied tool calls were executed.", "",
+               "| Scenario | Model | Completion handling | Tools | Nested tools | Model HTTP calls | Refused model WS upgrades |",
                "| --- | --- | --- | ---: | ---: | ---: | ---: |"]
     for report in reports:
-        handling = "Text delivered" if report['outcome']['ok'] else "Text-only image result rejected"
+        handling = completion_label(report["outcome"])
         summary.append(f"| {report['scenario']} | {', '.join(report['models_requested'])} | "
                        f"{handling} | {len(report['tools_offered'])} | "
                        f"{len(report['code_mode_nested_tools'])} | {report['responses_calls']} | "
                        f"{len(report['websocket_upgrades'])} |")
+    if failed_assertions:
+        summary.extend(["", "## Failed assertions", "", *(f"- {failure}" for failure in failed_assertions)])
     (OUT / "probe-summary.md").write_text("\n".join(summary) + "\n", encoding="utf-8")
 
     server.shutdown()
@@ -551,8 +627,8 @@ def main_entry() -> int:
             print(f"  - {failure}", file=sys.stderr)
         return 1
 
-    print("\nPROBE PASSED: text delivery and all four thread tool surfaces satisfy the checks; "
-          "real Codex image-tool execution was not performed.")
+    print(f"\nPROBE PASSED: text delivery and {len(reports)} thread tool surfaces satisfy the checks. "
+          "No image tool was invoked in this probe.")
     return 0
 
 

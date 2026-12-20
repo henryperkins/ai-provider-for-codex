@@ -135,7 +135,7 @@ class DiagnosticsChecksTest(unittest.TestCase):
             {"id": "app_server", "label": "app-server handshake", "status": "pass", "detail": ""},
             {"id": "generation_policy", "label": "Generation policy enforced", "status": "pass", "detail": ""},
         ]
-        for installed, ok in (("0.162.1", True), ("0.163.0", False)):
+        for installed, ok in (("0.179.0", True), ("0.180.0", False)):
             with self.subTest(installed=installed):
                 cli = {"id": "codex_cli", "label": "Codex CLI", "status": "pass",
                        "detail": f"codex-cli {installed} at /usr/local/bin/codex"}
@@ -165,7 +165,7 @@ def qualified_thread(**overrides):
 
 
 class FakeDiagnosticSession:
-    """Answers thread/start and a two-page experimentalFeature/list like Codex 0.162.1."""
+    """Answers thread/start and a two-page experimentalFeature/list like Codex 0.179.0."""
 
     def __init__(self, thread_started=None, features=None, *, endless=False):
         self.thread_started = qualified_thread() if thread_started is None else thread_started
@@ -180,7 +180,7 @@ class FakeDiagnosticSession:
         if method == "experimentalFeature/list":
             items = [{"name": name, "enabled": enabled} for name, enabled in self.features.items()]
             if self.endless:
-                return {"data": items[:1], "nextCursor": "again"}
+                return {"data": [], "nextCursor": "again"}
             if params["cursor"] is None:
                 return {"data": items[:3], "nextCursor": "page-2"}
             return {"data": items[3:], "nextCursor": None}
@@ -273,17 +273,17 @@ class CodexVersionCheckTest(unittest.TestCase):
         return main._check_codex_version({"id": "codex_cli", "label": "Codex CLI", "status": "pass", "detail": detail})
 
     def test_qualified_release_passes(self):
-        self.assertEqual(main.QUALIFIED_CODEX_VERSION, "0.162.1")
-        row = self.version_row("codex-cli 0.162.1 at /usr/local/bin/codex")
+        self.assertEqual(main.QUALIFIED_CODEX_VERSION, "0.179.0")
+        row = self.version_row("codex-cli 0.179.0 at /usr/local/bin/codex")
         self.assertEqual((row["id"], row["label"], row["status"]), ("codex_version", "Codex version qualified", "pass"))
 
     def test_other_release_warns(self):
-        row = self.version_row("codex-cli 0.163.0 at /usr/local/bin/codex")
+        row = self.version_row("codex-cli 0.180.0 at /usr/local/bin/codex")
         self.assertEqual(row["status"], "warn")
-        self.assertEqual(row["detail"], "0.163.0 installed; this sidecar release is qualified against 0.162.1")
+        self.assertEqual(row["detail"], "0.180.0 installed; this sidecar release is qualified against 0.179.0")
 
     def test_prerelease_of_the_qualified_version_warns(self):
-        self.assertEqual(self.version_row("codex-cli 0.162.1-alpha.2 at /opt/codex")["status"], "warn")
+        self.assertEqual(self.version_row("codex-cli 0.179.0-alpha.2 at /opt/codex")["status"], "warn")
 
     def test_unrecognized_version_output_warns(self):
         row = self.version_row("codex 1.2.3 at /usr/local/bin/codex")
@@ -295,7 +295,7 @@ class GenerationPolicyCheckTest(unittest.TestCase):
     def test_disabled_feature_list_is_pinned(self):
         self.assertEqual(
             main.GENERATION_DISABLED_FEATURES,
-            ("shell_tool", "stable_environment_tools", "view_image", "multi_agent", "multi_agent_v2", "apps", "plugins"),
+            ("shell_tool", "stable_environment_tools", "goals", "send_message_to_user_async", "view_image", "multi_agent", "multi_agent_v2", "apps", "plugins"),
         )
 
     def test_passes_when_codex_confirms_policy_and_features(self):
@@ -350,6 +350,17 @@ class GenerationPolicyCheckTest(unittest.TestCase):
         row = main._check_generation_policy(FakeDiagnosticSession(endless=True))
         self.assertEqual(row["status"], "fail")
         self.assertIn("20 pages", row["detail"])
+
+    def test_conflicting_feature_rows_cannot_mask_an_enabled_tool(self):
+        session = mock.Mock()
+        session.request.side_effect = [
+            qualified_thread(),
+            {"data": [{"name": "apps", "enabled": True}], "nextCursor": "page-2"},
+            {"data": [{"name": "apps", "enabled": False}]},
+        ]
+        row = main._check_generation_policy(session)
+        self.assertEqual(row["status"], "fail")
+        self.assertIn("duplicate feature", row["detail"])
 
     def test_fails_when_the_probe_times_out(self):
         session = mock.Mock()

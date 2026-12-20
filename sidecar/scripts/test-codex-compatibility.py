@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Exercise the real sidecar transport against a named, unauthenticated Codex CLI.
 
-Run: CODEX_BIN=/path/to/codex python3 sidecar/scripts/test-codex-compatibility.py --version 0.162.1
+Run: CODEX_BIN=/path/to/codex python3 sidecar/scripts/test-codex-compatibility.py --version 0.179.0
+Windows: python -B sidecar/scripts/test-codex-compatibility.py --latest-windows
 No login or generation is performed. Existing user credentials are never loaded.
 """
 
@@ -28,10 +29,28 @@ def check(condition: bool, message: str) -> None:
     print(f"OK: {message}")
 
 
+def latest_windows() -> str:
+    """Check both installed Windows x64 executables against the official stable release."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts/qualification"))
+    from artifacts import verify
+    from codex_release import latest_release
+
+    binary = os.environ.get("CODEX_BIN") or shutil.which("codex.exe")
+    if sys.platform != "win32" or not binary:
+        raise RuntimeError("Run on Windows with CODEX_BIN pointing to the installed Windows x64 codex.exe.")
+    version, release = latest_release(main.QUALIFIED_CODEX_VERSION, {}, windows=True)
+    cli = Path(binary).resolve(strict=True)
+    for field, file in (("cli", cli), ("host", cli.with_name("codex-code-mode-host.exe"))):
+        verify(file, release[field])
+        print(f"Verified {file.name} for {version}: {release[field]}")
+    os.environ["CODEX_BIN"] = str(cli)
+    return version
+
+
 def run(expected_version: str) -> None:
     binary = os.environ.get("CODEX_BIN") or shutil.which("codex")
     if not binary:
-        raise RuntimeError("Install the pinned Codex CLI or set CODEX_BIN to its executable.")
+        raise RuntimeError("Install the requested Codex CLI or set CODEX_BIN to its executable.")
     main.CODEX_BIN = binary
 
     # Keep only operating-system essentials. In particular, do not inherit API
@@ -55,7 +74,7 @@ def run(expected_version: str) -> None:
 
             schema_root = root / "schema"
             subprocess.run(
-                [binary, "app-server", "generate-json-schema", "--out", str(schema_root)],
+                [*main.codex_app_server_command(), "generate-json-schema", "--out", str(schema_root)],
                 capture_output=True, text=True, check=True, timeout=30,
             )
             login_schema = json.loads((schema_root / "v2" / "LoginAccountParams.json").read_text(encoding="utf-8"))
@@ -69,9 +88,10 @@ def run(expected_version: str) -> None:
                 "account/read accepts the refreshToken boolean used for managed-auth refresh",
             )
 
-            session = main.JsonRpcSession(codex_home)
+            session = main.JsonRpcSession(codex_home, catalog="diagnostic")
             try:
                 session.start(initialize_timeout=15)
+                check(session._catalog_dir is not None, "app-server confirmed the restricted model catalog")
                 account = session.request("account/read", {"refreshToken": False}, timeout=15)
                 check(account.get("account") is None, "real app-server starts with no connected account")
 
@@ -99,7 +119,7 @@ def run(expected_version: str) -> None:
                     # the rest from the thread policy; both must reach the thread.
                     # The names are listed here, not read from main, so that
                     # the smoke test checks the sidecar's own list too.
-                    for name in ("shell_tool", "stable_environment_tools", "view_image", "multi_agent", "multi_agent_v2",
+                    for name in ("shell_tool", "stable_environment_tools", "goals", "send_message_to_user_async", "view_image", "multi_agent", "multi_agent_v2",
                                  "apps", "plugins"):
                         check(features.get(name) is False, f"{kind} thread disables the real {name} feature")
                     check(features.get("image_generation") is image_generation,
@@ -134,6 +154,9 @@ def run(expected_version: str) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--version", required=True, help="Exact expected codex-cli version")
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--version", help="Exact expected codex-cli version")
+    target.add_argument("--latest-windows", action="store_true",
+                        help="Resolve latest stable and verify Windows x64 CLI and code-mode host digests online")
     args = parser.parse_args()
-    run(args.version)
+    run(latest_windows() if args.latest_windows else args.version)

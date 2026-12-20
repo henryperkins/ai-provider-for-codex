@@ -8,7 +8,7 @@ while IFS= read -r -d '' file; do
 	php -l "$file" >/dev/null
 done < <(find "$ROOT_DIR" -type f -name '*.php' -not -path '*/vendor/*' -print0)
 
-for release_exclusion in "/docs" "/sidecar/scripts"; do
+for release_exclusion in ".github" "/docs" "/sidecar/scripts"; do
 	if ! grep -Fxq "$release_exclusion" "$ROOT_DIR/scripts/release-exclude.txt"; then
 		echo "scripts/release-exclude.txt must exclude $release_exclusion from release zips." >&2
 		exit 1
@@ -19,7 +19,7 @@ plugin_check_excludes="$(
 	sed -n 's/^EXCLUDE_DIRECTORIES="\([^"]*\)".*/\1/p' "$ROOT_DIR/scripts/plugin-check-release.sh" | head -n 1
 )"
 
-for plugin_check_exclusion in "docs" "sidecar/scripts"; do
+for plugin_check_exclusion in ".github" "docs" "sidecar/scripts"; do
 	case ",$plugin_check_excludes," in
 		*,"$plugin_check_exclusion",*) ;;
 		*)

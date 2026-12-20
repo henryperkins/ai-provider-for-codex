@@ -5,11 +5,11 @@ This checklist is specific to `scriptorium-ai-provider-for-codex`.
 Use it before submitting a zip to the WordPress.org plugin directory and again before publishing the first approved SVN release.
 
 Last reviewed: 2026-07-02
-Version and requirement references refreshed: 2026-10-21
+Compatibility references refreshed on 2026-12-20
 
 ## Current Status Summary
 
-- `[pass]` Header version and readme stable tag currently match: `2.1.4` (unreleased candidate; qualification and deployment limits are recorded in [`docs/release-qualification-2.1.4.md`](./docs/release-qualification-2.1.4.md))
+- `[pass]` Header version and readme stable tag both say `2.1.4`. The [published artifact](./docs/release-qualification-2.1.4.md) and [working-tree candidate](./docs/compatibility-2026-12-20.md) have distinct contents.
 - `[pass]` `Requires at least` and `Requires PHP` are aligned between the main plugin file and `readme.txt`
 - `[pass]` Local verification script currently passes
 - `[pass]` Plugin Check has been run locally against the release-style file set and currently reports no findings
@@ -18,7 +18,7 @@ Version and requirement references refreshed: 2026-10-21
 - `[pass]` A standalone GPL-2.0-or-later LICENSE file is present in the project root
 - `[pass]` The release zip includes `sidecar/` so the readme installation instructions work from the installed plugin directory
 - `[pass]` The plugin was renamed to lead with `Scriptorium` so the display name no longer leads with `Codex`; `Codex` now appears only as a descriptive reference. The slug intentionally keeps the `codex` token for continuity. Confirm the residual descriptive use is acceptable at submission time.
-- `[verify at submission time]` `Tested up to: 7.1` is reasonable right now, but it must be re-checked against the current stable or release-candidate WordPress version on submission day
+- `[verify at submission time]` The local matrix covers WordPress 7.2. Recheck the current WordPress version on submission day.
 
 ## 1. WordPress.org Account And Ownership
 
@@ -62,7 +62,7 @@ Repo notes:
 - `Text Domain: scriptorium-ai-provider-for-codex` in [`scriptorium-ai-provider-for-codex.php`](./scriptorium-ai-provider-for-codex.php)
 - `Requires at least: 7.0` in [`scriptorium-ai-provider-for-codex.php`](./scriptorium-ai-provider-for-codex.php)
 - `Requires PHP: 7.4` in [`scriptorium-ai-provider-for-codex.php`](./scriptorium-ai-provider-for-codex.php)
-- `Tested up to: 7.1` in [`readme.txt`](./readme.txt)
+- `Tested up to: 7.2` in [`readme.txt`](./readme.txt)
 
 ## 4. Public Documentation Quality
 
@@ -121,7 +121,7 @@ Repo notes:
 
 - Admin actions and REST routes appear to be protected in the current implementation.
 - The sidecar uses loopback plus bearer-token auth and constant-time token comparison.
-- Plugin Check 1.9.0 is installed on this site, and a release-style run currently reports no findings via `WP_PATH=/home/dev/wp-hperkins-com bash scripts/plugin-check-release.sh`.
+- The [local gate](./docs/local-release-gate.md) runs Plugin Check 2.2.0 on the source and the installed ZIP.
 - A raw Plugin Check run against the symlinked development checkout is expected to report dev-only files such as `.gitignore`, `.distignore`, `scripts/`, `phpstan-stubs.php`, and internal root markdown. Those files are excluded from the release package.
 - Re-run Plugin Check against the final installable file set on submission day.
 
@@ -179,8 +179,7 @@ Repo notes:
 
 - Local verification currently passes using [`scripts/verify.sh`](./scripts/verify.sh).
 - The verification script covers text generation through the default loopback runtime URL so regressions caused by `wp_safe_remote_request()` rejecting `http://127.0.0.1:4317` are caught before release.
-- A release-style zip currently builds successfully at `../plugin-builds/scriptorium-ai-provider-for-codex-2.1.zip`.
-- Plugin Check 1.9.0 is installed on this site and `WP_PATH=/home/dev/wp-hperkins-com bash scripts/plugin-check-release.sh` currently reports no findings.
+- Use [the local gate](./docs/local-release-gate.md) to build the candidate twice, compare hashes, install the ZIP and run Plugin Check on the installed files. Keep the manifest with the submitted build.
 
 ## 10. Submission Packet
 

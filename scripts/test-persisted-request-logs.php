@@ -1,6 +1,6 @@
 <?php
 /**
- * Default-sink regressions for wp eval-file on a disposable AI 1.4 site.
+ * Default-sink regressions for wp eval-file on a disposable WordPress AI site.
  * All HTTP is intercepted; fixture rows, users, options and hooks are restored.
  * Enable AI Request Logging before running this script.
  *
@@ -37,6 +37,7 @@ $codex_connection_id = 'codex-persist-connection-' . $codex_token;
 $codex_original_user = get_current_user_id();
 $codex_user_id = 0;
 $codex_requests = 0;
+$codex_blocked_http = 0;
 $codex_reply_kind = 'success';
 $codex_missing = 'codex-missing-' . $codex_token;
 $codex_saved_options = array();
@@ -50,8 +51,12 @@ $codex_count = static function () use ( $codex_table, &$codex_user_id, $codex_mo
 	global $wpdb;
 	return (int) $wpdb->get_var( $wpdb->prepare( 'SELECT COUNT(*) FROM %i WHERE user_id = %d AND model = %s', $codex_table, $codex_user_id, $codex_model_id ) );
 };
-$codex_http = static function ( $preempt, array $args, string $url ) use ( &$codex_requests, &$codex_reply_kind, $codex_token ) {
-	if ( '/v1/responses/text' !== (string) wp_parse_url( $url, PHP_URL_PATH ) ) {
+$codex_http = static function ( $preempt, array $args, string $url ) use ( &$codex_requests, &$codex_blocked_http, &$codex_reply_kind, $codex_token ) {
+	if ( false !== $preempt ) {
+		return $preempt;
+	}
+	if ( 'http://127.0.0.1:4317/v1/responses/text' !== $url || 'POST' !== $args['method'] ) {
+		++$codex_blocked_http;
 		return new WP_Error( 'codex_fixture_unexpected_http', 'Persistence fixture refuses all other HTTP requests.' );
 	}
 	++$codex_requests;
@@ -77,7 +82,7 @@ try {
 	update_option( 'wpai_feature_ai-request-logging_enabled', true );
 	update_option( Settings::OPTION_RUNTIME_BASE_URL, 'http://127.0.0.1:4317' );
 	update_option( Settings::OPTION_RUNTIME_BEARER, 'isolated-persistence-inert' );
-	$codex_assert( true === RequestLogWriter::is_logging_enabled(), 'Active AI 1.4 logging works without the retired global option.' );
+	$codex_assert( true === RequestLogWriter::is_logging_enabled(), 'Active AI logging works without the retired global option.' );
 	$codex_created_user = wp_insert_user( array( 'user_login' => 'codex-persist-' . $codex_token, 'user_pass' => wp_generate_password(), 'role' => 'subscriber' ) );
 	if ( is_wp_error( $codex_created_user ) ) { throw new RuntimeException( 'Could not create the isolated fixture user.' ); }
 	$codex_user_id = (int) $codex_created_user;
@@ -143,5 +148,5 @@ try {
 	}
 	if ( false === $codex_saved_health ) { delete_transient( 'codex_provider_runtime_health' ); } else { set_transient( 'codex_provider_runtime_health', $codex_saved_health, 10 * MINUTE_IN_SECONDS ); }
 }
-echo wp_json_encode( array( 'assertions' => $codex_tests, 'requests' => $codex_requests, 'failures' => $codex_failures, 'live_runtime_requests' => 0 ), JSON_PRETTY_PRINT ) . "\n";
+echo wp_json_encode( array( 'assertions' => $codex_tests, 'requests' => $codex_requests, 'failures' => $codex_failures, 'blocked_other_http' => $codex_blocked_http ), JSON_PRETTY_PRINT ) . "\n";
 if ( array() !== $codex_failures ) { throw new RuntimeException( 'Persisted request-log regressions failed.' ); }

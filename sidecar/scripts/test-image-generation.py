@@ -29,6 +29,10 @@ class FakeSession:
 
     def request(self, method, params=None, *, timeout=main.REQUEST_TIMEOUT):
         self.requests.append((method, params or {}, timeout))
+        if method == "experimentalFeature/list":
+            config = next(p["config"] for name, p, _ in self.requests if name == "thread/start")
+            return {"data": [{"name": name, "enabled": False} for name in main.GENERATION_DISABLED_FEATURES]
+                    + [{"name": "image_generation", "enabled": config["features.image_generation"]}]}
         if method not in self.responses:
             raise AssertionError(f"Unexpected request: {method}")
         response = self.responses[method]
@@ -42,7 +46,7 @@ class FakeSession:
 
 
 def qualified_thread(thread_id):
-    # thread/start result as Codex 0.162.1 returns it for the sidecar's policy.
+    # thread/start result as Codex 0.179.0 returns it for the sidecar's policy.
     return {
         "thread": {"id": thread_id, "environments": []},
         "approvalPolicy": "never",
@@ -167,7 +171,8 @@ class GenerateImageTest(unittest.TestCase):
         )
 
         @contextmanager
-        def fake_session(codex_home):
+        def fake_session(codex_home, *, generation=False):
+            self.assertTrue(generation)
             yield fake
 
         image_url = f"data:image/png;base64,{PNG_BASE64}"
@@ -201,7 +206,8 @@ class GenerateImageTest(unittest.TestCase):
         fake = FakeSession({"modelProvider/capabilities/read": {"imageGeneration": False}})
 
         @contextmanager
-        def fake_session(codex_home):
+        def fake_session(codex_home, *, generation=False):
+            self.assertTrue(generation)
             yield fake
 
         with mock.patch.object(main, "STORAGE_ROOT", storage_root), mock.patch.object(
@@ -226,7 +232,8 @@ class GenerateImageTest(unittest.TestCase):
         )
 
         @contextmanager
-        def fake_session(codex_home):
+        def fake_session(codex_home, *, generation=False):
+            self.assertTrue(generation)
             yield fake
 
         with mock.patch.object(main, "STORAGE_ROOT", storage_root), mock.patch.object(
@@ -297,7 +304,8 @@ class GenerateImageTest(unittest.TestCase):
         )
 
         @contextmanager
-        def fake_session(codex_home):
+        def fake_session(codex_home, *, generation=False):
+            self.assertTrue(generation)
             yield fake
 
         with mock.patch.object(main, "STORAGE_ROOT", storage_root), mock.patch.object(

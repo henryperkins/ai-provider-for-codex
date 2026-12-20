@@ -1,114 +1,83 @@
-# Offline Tool-Surface Probe
+# Offline Codex verification
 
-This qualification helper runs the real sidecar text/image paths and official
-Codex **0.162.1** against a loopback HTTPS mock. The Docker container has
-`--network none`, receives no real credentials, and uses an unsigned synthetic
-token. It observes the tool specs offered to `gpt-5.5` (direct-tool) and
-`gpt-6-astra` (code-mode), and returns a fixed normal text completion on both
-text and image threads. It never returns function calls, code-mode programs
-or other tool calls.
-
-Text scenarios verify delivery through the real sidecar. Image scenarios verify
-the offered image-thread tools, successful Codex turn completion, and the
-sidecar's rejection of text-only output. They **do not qualify successful image
-delivery through real Codex**. Codex 0.162.1 parses a directly supplied hosted
-`image_generation_call` but its live non-tool item path does not forward that
-result as an image item; its working image path requires an image-tool call.
-The observational-only scope was retained explicitly during qualification.
-Image delivery remains covered separately by `test-image-generation.py` and
-`test-generation-contract.py` with inert protocol fixtures. The matching
-code-mode host is installed, but no model-supplied program is run.
-
-## Inputs
-
-Use Linux x86_64, Docker, Bash, `sha256sum`, and a locally available
-`node:24-bookworm` image (Python 3.11 and OpenSSL included). The runner never
-downloads assets or pulls an image. Obtain these inputs before running it:
-
-| Official asset | SHA-256 |
-| --- | --- |
-| [Codex musl archive](https://github.com/openai/codex/releases/download/rust-v0.162.1/codex-x86_64-unknown-linux-musl.tar.gz) | `86f268d81b898f3e144c5ecff2ad2fda2c5802e042d6195b72538fe0fa125057` |
-| [Code-mode host musl archive](https://github.com/openai/codex/releases/download/rust-v0.162.1/codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz) | `458239ea45c1fc508d89695f180ab352f2834709a8a46929a4466f4f04399ada` |
-| [models-manager/models.json](https://raw.githubusercontent.com/openai/codex/092d3acd6bec3e3a14bdc7e7a2810ab628ab759d/codex-rs/models-manager/models.json) | `943ca7fe1d19ed019054158303f0dbbd80b3bef43b3aa425a71aa7cb3fb52c2b` |
-
-The archive hashes match the official GitHub release asset digests. The model
-file is pinned to the commit behind `rust-v0.162.1`; its hash was calculated from
-that source. `run.sh` also checks the extracted binary hashes before executing.
+From an unprivileged Linux x86_64 checkout with Docker, run the
+[local runner](../../../docs/local-release-gate.md) against the latest stable
+Codex release. The resolver verifies OpenAI's published checksums for both
+the CLI and the code-mode host. The actual turns run in network-disabled
+containers using synthetic account data and a loopback HTTPS backend.
 
 ```bash
+evidence=$(mktemp -d "$HOME/codex-check.XXXXXXXX")
+python3 -B scripts/qualification/run.py --suite codex --out "$evidence/latest"
+python3 -B scripts/qualification/run.py --suite codex --offline --out "$evidence/reference"
+```
+
+The second command uses cached inputs for the repository's tested
+reference, **0.179.0**. Online runs can test a newer release without
+editing [releases.json](releases.json). A missing digest, changed digest
+for a known release, unavailable dependency or unsupported protocol must
+be investigated. Check `results.json` and the logs for the resolved release
+and individual outcomes.
+
+## What each check establishes
+
+- The real CLI smoke checks generated login and account schemas, ephemeral
+  threads, approval and sandbox policy, empty environments, feature status,
+  image capability, diagnostics and process restart. It never logs in.
+- The [observational probe](probe.py) exercises text and image threads
+  through the sidecar. Each fresh synthetic account receives the matching
+  model catalog with one modified display name. The marker checks that
+  account metadata survives the sidecar's tool restrictions. The probe
+  checks catalog acknowledgement, cleanup and policy echoes, then inspects
+  the actual HTTP request. It requires a single successful model request,
+  a completed turn, and no Apps, Plugins or unexpected backend paths.
+  WebSocket upgrades to the model endpoint are refused with HTTP 426.
+- Direct text requires an explicit empty `tools` array. Direct image allows
+  only `image_gen.imagegen`. Code-mode tools are limited to `functions.exec`
+  and `functions.wait`. The nested declarations may expose only
+  `list_mcp_resources`, `list_mcp_resource_templates` and `read_mcp_resource`,
+  plus `image_gen__imagegen` on image threads. Both image modes must expose
+  the image tool. Missing observations, invalid tool declarations and
+  tool results fail the observational check. It returns only fixed text
+  and verifies that an image turn rejects that text.
+- [Native image delivery](delivery.py) uses a separate container. On a
+  direct-tool image turn its mock asks for one fixed, file-free image call,
+  supplies known PNG bytes at the image endpoint, then receives the tool
+  result. The sidecar must return those bytes and the request ID after a
+  completed image item. This verifies the CLI path with an inert backend.
+  No real image service, user account or model-supplied program is used.
+- [Interface observations](interfaces.py) compare a control image-input
+  turn with one adding an inert dynamic function and two prospective token
+  fields. The raw app-server schema, CLI help and observed wire fields go
+  to `interfaces-<version>/`. These experiments grant no WordPress capabilities.
+- The separate `--suite sdks` uses [locked packages](sdk-lock.json) and the
+  corresponding CLI. It exercises the Python and TypeScript clients with a
+  local PNG. See [the results and limits](../../../docs/compatibility-2026-12-20.md).
+
+## Standalone replay
+
+The lower-level `run.sh` never downloads an image or assets. It requires
+a locally installed `node:24-bookworm` image (or `PROBE_IMAGE`), Bash and
+Python 3.11+. Choose a complete set of matching files from
+[releases.json](releases.json). It records archive and executable hashes
+and identifies the source commit for the model fixture. The lower-level
+runner checks the three extracted input hashes and actual CLI version.
+
+```bash
+PROBE_VERSION=0.179.0 \
 CODEX_BIN=/path/to/codex-x86_64-unknown-linux-musl \
 CODEX_CODE_MODE_HOST_BIN=/path/to/codex-code-mode-host-x86_64-unknown-linux-musl \
 MODELS_JSON=/path/to/models.json \
-PROBE_OUT=/path/to/disposable-evidence-directory \
-bash sidecar/scripts/offline-tool-surface-probe/run.sh
+PROBE_OUT=/path/to/new-evidence-directory \
+bash sidecar/scripts/offline-tool-surface-probe/run.sh --all-models
 ```
 
-`PROBE_OUT` is optional; otherwise a temporary output directory is created.
-`PROBE_IMAGE` may identify an already-installed compatible image. The image ID
-and the sidecar, probe and model-file hashes are recorded in `probe-report.json`.
-The runner creates a throwaway CA and localhost certificate inside the container
-and forwards the CA through `SSL_CERT_FILE`, exercising the real child-process
-passthrough. Its exit trap removes its own named container even if interrupted.
-
-## Assertions And Evidence
-
-Each scenario must make exactly one inspectable model HTTP request, expose a
-nonempty surface in the expected direct/code-mode format, and report a completed
-turn under the echoed generation policy. Text scenarios must deliver the exact
-fixed text; image scenarios must reject its text-only result. The fixed
-model-facing allowlist is:
-
-`request_user_input`, `request_user_input_async`, `get_goal`, `create_goal`,
-`update_goal`, `list_mcp_resources`, `list_mcp_resource_templates`,
-`read_mcp_resource`, `clock.sleep`, `functions.exec`, `functions.wait`, plus
-`image_gen.imagegen` only for image threads. Code-mode envelopes also use the
-explicit aliases `functions.request_user_input` and
-`functions.request_user_input_async`.
-
-Nested code-mode names are checked separately: `get_goal`, `create_goal`,
-`update_goal`, the three MCP resource helpers, and `clock__curr_time` (the
-read-only clock helper observed on 0.162.1). Only image threads may include
-`image_gen__imagegen`. Unknown nested names fail the probe even when the outer
-`functions.exec` envelope is allowed.
-The nested parser accepts only the audited one-method TypeScript declaration
-format. Multiple members in one tools declaration, uninspected declarations or
-other unknown shapes fail qualification instead of silently accepting a subset.
-
-Every backend path and response status is recorded, together with the full
-offered specs from both top-level `tools` and `additional_tools` input items.
-Only the enumerated model, account/settings, rate-limit and analytics paths are
-accepted; account and analytics payloads are not saved. Any `/ps/`, `/plugins/`,
-`/ps/mcp` or other unexpected endpoint fails. Codex
-0.162.1 attempts a websocket upgrade on the **model responses endpoint**; the
-mock refuses it with HTTP 426 and Codex falls back to HTTP. All upgrades must
-be limited to that endpoint and refused; HTTP 101 or an upgrade elsewhere fails.
-This proves absence of Apps/Plugins traffic in the mock, not absence of the
-model transport's websocket attempt.
-
-Outputs are `probe-report.json` (observations and assertions) and
-`probe-summary.md` (qualification table). Auth headers are not logged. Exit 1
-means an assertion failed; retain that evidence when investigating.
-
-Malformed tool specs retain the offered specs and an explicit observation error
-in the report while the mock still completes its response. Any such error fails
-qualification. The credential-free handler/checker regressions run as part of
-`scripts/verify.sh`, or separately with
-`python3 sidecar/scripts/test-tool-surface-probe.py`; they do not require Docker
-or the external Codex/model inputs.
-
-## Mock Setup Details
-
-- Workspace routing requires **HTTPS**; a plain HTTP mock does not follow the
-  same account-routing path.
-- The synthetic user's `config.toml` redirects both base URLs to loopback and
-  disables request compression so the Python 3.11 mock can inspect JSON bodies.
-  Image scenarios select their underlying text model through this test-only
-  config; production `codex-image` sends no runtime model override.
-- Code-mode models can place tool specs inside `additional_tools` input items;
-  checking only the top-level `tools` array misses those tools.
-
-The probe's per-user configuration exists solely to direct requests to the mock.
-It is not a recommended production configuration and will intentionally trigger
-the sidecar's per-user configuration diagnostic. No MCP server, hook or plugin
-marketplace is configured. All runtime and TLS state is disposable. This helper
-and its external inputs are excluded from the plugin ZIP by `/sidecar/scripts`.
+With no flag, this runs the four representative cases for `gpt-5.5` and
+`gpt-6-astra`. The full verification command adds the other models in the
+release catalog, including hidden entries. This does not establish that an
+account can use those models. Use `--delivery` or `--interfaces` to run
+those checks individually. The `--sdks` run also needs `PROBE_SDK_DIR`.
+A temporary CA, the mock server key and all synthetic homes live in the
+container's temporary filesystems. The reports retain offered tool specs
+and diagnostic metadata. Keep the reports separate from the distributable
+ZIP, which excludes `sidecar/scripts`.

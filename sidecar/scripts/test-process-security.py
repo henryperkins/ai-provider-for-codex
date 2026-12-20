@@ -38,10 +38,24 @@ class ProcessSecurityTest(unittest.TestCase):
             "if '--version' in sys.argv:\n"
             "    print('codex-cli fixture')\n"
             "    sys.exit(0)\n"
+            "home = Path(os.environ['CODEX_HOME'])\n"
+            "if 'debug' in sys.argv:\n"
+            "    (home / 'debug-args').write_text(json.dumps(sys.argv[1:]))\n"
+            "    print(json.dumps({'models': [{'slug': 'account-model', 'display_name': 'Account model',\n"
+            "         'apply_patch_tool_type': 'freeform', 'experimental_supported_tools': ['send_message_to_user_async'], 'supports_search_tool': True}, {'slug': 'other'}]}))\n"
+            "    sys.exit(0)\n"
             "for line in sys.stdin:\n"
             "    message = json.loads(line)\n"
             "    if 'id' in message:\n"
-            "        print(json.dumps({'id': message['id'], 'result': {}}), flush=True)\n",
+            "        result = {}\n"
+            "        if message['method'] == 'config/read' and not (home / 'ignore-config').exists():\n"
+            "            key, path = sys.argv[-1].split('=', 1)\n"
+            "            result = {'config': {key: json.loads(path)}}\n"
+            "        if message['method'] == 'thread/start':\n"
+            "            result = {'model': message['params'].get('model')}\n"
+            "            if (home / 'substitute').exists():\n"
+            "                result = {'model': 'other'}\n"
+            "        print(json.dumps({'id': message['id'], 'result': result}), flush=True)\n",
             encoding="utf-8",
         )
         real_popen = subprocess.Popen
@@ -71,8 +85,109 @@ class ProcessSecurityTest(unittest.TestCase):
                 if reader is not None:
                     reader.join(timeout=5)
                 if process is not None and process.stdout is not None:
-                    process.stdout.close()
+                    self.assertTrue(process.stdout.closed, "The app-server reader owns its output stream")
         return json.loads(self.environment_report.read_text(encoding="utf-8"))
+
+    def test_generation_catalog_is_scoped_private_and_checked_before_use(self):
+        with main.app_server_session(self.home, generation=True) as first:
+            args = json.loads((self.home / "debug-args").read_text())
+            self.assertEqual(args, ["--disable", "apps", "--disable", "plugins", "debug", "models"])
+            path = Path(first._catalog_dir.name) / "models.json"
+            self.assertEqual(path.parent.parent, self.home)
+            if os.name == "posix":
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(json.loads(path.read_text()), {"models": [
+                {"slug": "account-model", "display_name": "Account model",
+                 "apply_patch_tool_type": None, "supports_search_tool": False, "experimental_supported_tools": []},
+                {"slug": "other", "apply_patch_tool_type": None, "supports_search_tool": False, "experimental_supported_tools": []},
+            ]})
+            args = json.loads(self.environment_report.read_text())["__ARGV__"]
+            self.assertEqual(args[:-1], ["app-server", "--disable", "apps", "--disable", "plugins", "--config"])
+            self.assertEqual(args[-1], "model_catalog_json=" + json.dumps(str(path.resolve()), ensure_ascii=False))
+            self.assertEqual(first.request("thread/start", {"model": "account-model"})["model"], "account-model")
+            for model in (None, "unknown", [], {}):
+                with self.subTest(model=model), self.assertRaises(main.HttpError) as error:
+                    first.request("thread/start", {"model": model})
+                self.assertEqual(error.exception.code, "runtime_policy_rejected")
+            (self.home / "substitute").touch()
+            for requested in ("unknown", "account-model"):
+                with self.subTest(requested=requested), self.assertRaises(main.HttpError) as error:
+                    first.request("thread/start", {"model": requested})
+                self.assertEqual(error.exception.code, "runtime_policy_rejected")
+            self.assertEqual(first.request("thread/start", {})["model"], "other")
+            with main.app_server_session(self.home, generation=True) as second:
+                other = Path(second._catalog_dir.name)
+                child = second._proc
+                self.assertNotEqual(path.parent, other)
+                self.assertTrue(path.is_file())
+            for thread in (second._reader, second._stderr_reader):
+                thread.join(timeout=5)
+                self.assertFalse(thread.is_alive())
+            self.assertTrue(all(stream.closed for stream in (child.stdin, child.stdout, child.stderr)))
+            self.assertFalse(other.exists())
+            self.assertTrue(path.is_file())
+        self.assertFalse(path.parent.exists())
+
+    def test_configuration_ignored_is_fatal_and_cleans_up(self):
+        self.home.mkdir(parents=True)
+        (self.home / "ignore-config").touch()
+        with self.assertRaises(main.HttpError) as error:
+            with main.app_server_session(self.home, generation=True):
+                self.fail("Must not start a turn")
+        self.assertEqual(error.exception.code, "runtime_policy_rejected")
+        self.assertEqual(list(self.home.glob(".wp-models-*")), [])
+
+    @unittest.skipUnless(os.name == "posix", "The optional atomic runtime installer targets Linux")
+    def test_runtime_upgrade_during_model_discovery_keeps_the_same_cli_for_launch(self):
+        current = self.root / "current"
+        for folder in ("first", "second"):
+            (self.root / folder).mkdir()
+        current.symlink_to("first", target_is_directory=True)
+        original = main.write_generation_catalog
+
+        def switch(*args, **kwargs):
+            models = original(*args, **kwargs)
+            current.unlink()
+            current.symlink_to("second", target_is_directory=True)
+            return models
+
+        with mock.patch.object(main, "CODEX_BIN", str(current / "codex")):
+            with mock.patch.object(main, "write_generation_catalog", side_effect=switch):
+                with main.app_server_session(self.home, generation=True):
+                    pass
+            with main.app_server_session(self.home, generation=True):
+                pass
+        self.assertEqual([call.args[0][0] for call in main.subprocess.Popen.call_args_list],
+                         [str(self.root / folder / "codex") for folder in ("first", "first", "second", "second")])
+
+    def test_diagnostic_catalog_is_bundled_and_control_session_needs_no_catalog(self):
+        with main.app_server_session(self.home):
+            self.assertFalse((self.home / "debug-args").exists())
+        session = main.JsonRpcSession(self.home, catalog="diagnostic")
+        try:
+            session.start()
+            self.assertEqual(json.loads((self.home / "debug-args").read_text())[-1], "--bundled")
+        finally:
+            session.close()
+
+    def test_invalid_or_unavailable_catalog_never_falls_back_to_unrestricted_generation(self):
+        for data in (b"private-output", b"null", b"{}", b'{"models":[]}', b'{"models":[null]}',
+                     b'{"models":[{"slug":" " }]}', b'{"models":[{"slug":"x"},{"slug":"x"}]}',
+                     subprocess.TimeoutExpired("private-output", 1), OSError("private-output"),
+                     subprocess.CalledProcessError(1, "private-output")):
+            with self.subTest(data=data), mock.patch.dict(os.environ, {"CODEX_WP_BEARER_TOKEN": "private-secret"}):
+                with mock.patch.object(main.subprocess, "run", return_value=mock.Mock(stdout=data),
+                                       side_effect=data if isinstance(data, Exception) else None) as run:
+                    with self.assertRaises(main.HttpError) as error, main.app_server_session(self.home, generation=True):
+                        self.fail("Missing policy should prevent any app-server launch")
+                    self.assertNotIn("CODEX_WP_BEARER_TOKEN", run.call_args.kwargs["env"])
+                    self.assertEqual(run.call_args.kwargs["env"]["CODEX_HOME"], str(self.home))
+                    self.assertEqual(run.call_args.kwargs["stderr"], subprocess.DEVNULL)
+                    self.assertEqual(error.exception.code, "runtime_policy_rejected")
+                    self.assertNotIn("private", str(error.exception))
+                    self.assertEqual(list(self.home.glob(".wp-models-*")), [])
+                    self.assertFalse(self.environment_report.exists())
 
     def test_app_server_child_receives_only_runtime_paths_and_scoped_homes(self):
         environment = self.start_session({

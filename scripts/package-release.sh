@@ -92,7 +92,16 @@ done < <(find "${TARGET_DIR}" -type f -name '*.php' -print0)
 (
 	cd "${STAGING_DIR}"
 	rm -f "${OUTPUT_ZIP}"
-	zip -qr "${OUTPUT_ZIP}" "${SLUG}"
+	if [[ -n "${SOURCE_DATE_EPOCH:-}" ]]; then
+		# Local qualification packages a frozen tree. Normalize the staged copy
+		# only, sort entries, and omit variable atime, UID and GID extra fields.
+		[[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]] || exit 1
+		export TZ=UTC LC_ALL=C
+		find "${SLUG}" -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
+		find "${SLUG}" -print0 | sort -z | xargs -0 zip -Xq "${OUTPUT_ZIP}"
+	else
+		zip -qr "${OUTPUT_ZIP}" "${SLUG}"
+	fi
 )
 
 echo "Created ${OUTPUT_ZIP}"

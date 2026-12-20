@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Regression tests for generation results, using Codex 0.162.1 wire shapes.
+"""Regression tests for generation results, using Codex 0.179.0 wire shapes.
 
 Run: python3 sidecar/scripts/test-generation-contract.py
 No Codex process, credentials, provider refresh, or generation is performed.
@@ -47,7 +47,7 @@ def completed_item(item, turn_id="turn_test"):
 
 
 def thread_started(approval="never", sandbox=None, environments=()):
-    # Codex 0.162.1 thread/start result shape (fields the sidecar reads).
+    # Codex 0.179.0 thread/start result shape (fields the sidecar reads).
     thread = {"id": "thread_test"}
     if environments is not None:
         thread["environments"] = list(environments)
@@ -78,6 +78,12 @@ class FixtureSession:
             if params.get("ephemeral") is not True:
                 raise AssertionError("Generation must keep prompts in an ephemeral thread")
             return self.started
+        if method == "experimentalFeature/list":
+            if params["threadId"] != "thread_test":
+                raise AssertionError("Feature checks must target the active thread")
+            config = next(p["config"] for name, p in self.requests if name == "thread/start")
+            return {"data": [{"name": name, "enabled": False} for name in main.GENERATION_DISABLED_FEATURES]
+                    + [{"name": "image_generation", "enabled": config["features.image_generation"]}]}
         if method == "turn/start":
             return {"turn": {"id": "turn_test"}}
         if method == "turn/interrupt":
@@ -116,11 +122,12 @@ class GenerationContractTest(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     @contextmanager
-    def session(self, notifications, capabilities=None, started=None, *, on_wait=None):
+    def session(self, notifications, capabilities=None, started=None, *, on_wait=None, generation_expected=True):
         fixture = FixtureSession(notifications, capabilities, started, on_wait=on_wait)
 
         @contextmanager
-        def open_session(codex_home):
+        def open_session(codex_home, *, generation=False):
+            self.assertIs(generation, generation_expected)
             self.assertEqual(codex_home, self.storage / "users" / "123")
             yield fixture
 
@@ -148,6 +155,7 @@ class GenerationContractTest(unittest.TestCase):
         })
         self.assertIsInstance(result, dict)
         thread_params = next(params for method, params in requests if method == "thread/start")
+        self.assertNotIn("model", next(params for method, params in requests if method == "turn/start"))
         self.assertEqual(thread_params, {
             "ephemeral": True,
             "approvalPolicy": "never",
@@ -155,6 +163,9 @@ class GenerationContractTest(unittest.TestCase):
             "environments": [],
             "config": {
                 "features.shell_tool": False,
+                "features.goals": False,
+                "features.send_message_to_user_async": False,
+                "tools.experimental_request_user_input.enabled": False,
                 "features.stable_environment_tools": False,
                 "features.view_image": False,
                 "features.multi_agent": False,
@@ -184,6 +195,9 @@ class GenerationContractTest(unittest.TestCase):
             "environments": [],
             "config": {
                 "features.shell_tool": False,
+                "features.goals": False,
+                "features.send_message_to_user_async": False,
+                "tools.experimental_request_user_input.enabled": False,
                 "features.stable_environment_tools": False,
                 "features.view_image": False,
                 "features.multi_agent": False,
@@ -204,10 +218,26 @@ class GenerationContractTest(unittest.TestCase):
         self.assertNotIn("turn/start", [method for method, _ in requests])
 
     def test_text_turn_is_refused_when_thread_policy_is_missing(self):
-        # Pre-0.162.1 shape: Codex echoed no effective policy at all.
+        # Legacy shape: Codex echoed no effective policy at all.
         result, requests = self.generate("text", [terminal(items=[text_item()])], started={"thread": {"id": "thread_test"}})
         self.assert_policy_refused(result, requests)
         self.assertEqual(result.data, {"approvalPolicy": None, "sandboxType": None, "environmentCount": None})
+
+    def test_generation_refuses_unconfirmed_or_changed_features_before_turn(self):
+        for kind in ("text", "image"):
+            features = dict.fromkeys(main.GENERATION_DISABLED_FEATURES, False)
+            features["image_generation"] = kind == "image"
+            for key in features:
+                for value in (None, not features[key], int(features[key])):
+                    with self.subTest(kind=kind, key=key, value=value):
+                        with mock.patch.object(main, "thread_feature_states", return_value={**features, key: value}):
+                            result, requests = self.generate(kind, [])
+                        self.assert_policy_refused(result, requests)
+            for error in (main.JsonRpcError("sensitive"), TimeoutError("sensitive")):
+                with mock.patch.object(main, "thread_feature_states", side_effect=error):
+                    result, requests = self.generate(kind, [])
+                self.assert_policy_refused(result, requests)
+                self.assertNotIn("sensitive", str(result))
 
     def test_image_turn_is_refused_when_sandbox_is_not_read_only(self):
         result, requests = self.generate("image", [terminal(items=[image_item()])],
@@ -437,7 +467,8 @@ class GenerationContractTest(unittest.TestCase):
         self.assertIsInstance(result, main.HttpError)
         self.assertEqual(result.code, "image_generation_usage_limit_exceeded")
         self.assertEqual(result.data, failure)
-        self.assertEqual([method for method, _ in requests], ["modelProvider/capabilities/read", "thread/start", "turn/start"])
+        self.assertEqual([method for method, _ in requests],
+                         ["modelProvider/capabilities/read", "thread/start", "experimentalFeature/list", "turn/start"])
 
     def test_untyped_failed_image_does_not_expose_raw_backend_fields(self):
         item = image_item("", {"type": "unknown", "secret": "must-not-escape"}, "failed")
@@ -521,7 +552,7 @@ class GenerationContractTest(unittest.TestCase):
         self.assertEqual([method for method, _ in requests], ["modelProvider/capabilities/read"])
 
     def test_snapshot_capability_rpc_failure_preserves_original_cause(self):
-        with self.session([], main.JsonRpcError("Snapshot capability failed", code=-32002)):
+        with self.session([], main.JsonRpcError("Snapshot capability failed", code=-32002), generation_expected=False):
             try:
                 result = main.RuntimeState().account_snapshot(123)
             except Exception as error:

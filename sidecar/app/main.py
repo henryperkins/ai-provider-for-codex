@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -17,7 +18,7 @@ from contextlib import contextmanager
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 from urllib.parse import parse_qs, urlparse
 
 CODEX_BIN = os.environ.get("CODEX_BIN", "/usr/local/bin/codex")
@@ -42,7 +43,7 @@ CHILD_STDERR_LINE_LIMIT = 240
 # The Codex CLI release this sidecar release was qualified against with the
 # compatibility smoke test and the offline tool-surface probe. Diagnostics warn
 # when another release is installed. Change it only after re-qualifying.
-QUALIFIED_CODEX_VERSION = "0.162.1"
+QUALIFIED_CODEX_VERSION = "0.179.0"
 INITIALIZE_CAPABILITY_OPTOUTS = [
     "codex/event/agent_message_content_delta",
     "codex/event/reasoning_content_delta",
@@ -59,17 +60,19 @@ INITIALIZE_CAPABILITY_OPTOUTS = [
 # `-c features.<name>=false`: `--disable` refuses to start on an unknown
 # feature name, while `-c` silently ignores one.
 CODEX_DISABLED_FEATURES = ("apps", "plugins")
-# Files Codex 0.162.1 reads from a CODEX_HOME that the sidecar never writes.
+# Files Codex reads from a CODEX_HOME that the sidecar never writes.
 # MCP servers and hooks defined in config.toml or hooks.json run as host
 # processes outside the thread policy, and config.toml can also change where
 # requests go; .env adds variables to the Codex process; the AGENTS files add
 # instructions to every generation for that user.
 USER_CONFIG_OVERRIDE_FILES = ("config.toml", "hooks.json", ".env", "AGENTS.md", "AGENTS.override.md")
-# Features every generation thread must report as disabled: the thread config
-# turns off the first five, the app-server launch flags the last two.
+# Features every generation thread must report as disabled. The model catalog
+# separately controls apply_patch and tool_search on modern Codex.
 GENERATION_DISABLED_FEATURES = (
     "shell_tool",
     "stable_environment_tools",
+    "goals",
+    "send_message_to_user_async",
     "view_image",
     "multi_agent",
     "multi_agent_v2",
@@ -77,11 +80,15 @@ GENERATION_DISABLED_FEATURES = (
 )
 
 
-def codex_app_server_command() -> list[str]:
-    command = [CODEX_BIN, "app-server"]
+def codex_command(*args: str) -> list[str]:
+    command = [CODEX_BIN, *args]
     for feature in CODEX_DISABLED_FEATURES:
         command.extend(["--disable", feature])
     return command
+
+
+def codex_app_server_command() -> list[str]:
+    return codex_command("app-server")
 
 
 class JsonRpcError(RuntimeError):
@@ -99,9 +106,54 @@ class HttpError(RuntimeError):
         self.data = data
 
 
+def write_generation_catalog(home: Path, path: Path, *, binary: str, bundled: bool, timeout: float) -> frozenset[str]:
+    """Retain the user's model metadata without model-selected tool opt-ins."""
+    # The CLI, using this user's scoped environment, owns account routing and
+    # refresh. Diagnostics must never ask for an account's live catalog.
+    command = [*codex_command(), "debug", "models"]
+    command[0] = binary
+    if bundled:
+        command.append("--bundled")
+    try:
+        result = subprocess.run(
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            cwd="/", env=codex_process_environment(home), timeout=timeout, check=True,
+        )
+        catalog = json.loads(result.stdout)
+        models = catalog.get("models") if isinstance(catalog, dict) else None
+        if not isinstance(models, list) or not models:
+            raise ValueError("missing models")
+        slugs: set[str] = set()
+        for model in models:
+            slug = optional_string(model.get("slug")) if isinstance(model, dict) else None
+            if not slug or slug != model["slug"] or slug in slugs:
+                raise ValueError("invalid model")
+            slugs.add(slug)
+            # Codex 0.179.0 selects these from ModelInfo. The legacy
+            # stable_environment_tools and tool_search switches are no-ops.
+            model["apply_patch_tool_type"] = None
+            model["supports_search_tool"] = False
+            # A model can opt into messaging and new tools even with the
+            # corresponding global feature off. This service has no UI for them.
+            model["experimental_supported_tools"] = []
+        with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as stream:
+            json.dump(catalog, stream, allow_nan=False)
+        return frozenset(slugs)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        # Never include raw model instructions, command output or account data.
+        raise HttpError(
+            "runtime_policy_rejected",
+            "Cannot prepare a restricted Codex model catalog. Check the installed Codex CLI and storage.",
+            HTTPStatus.BAD_GATEWAY,
+        ) from None
+
+
 class JsonRpcSession:
-    def __init__(self, codex_home: Path) -> None:
+    def __init__(self, codex_home: Path, *, catalog: Literal["generation", "diagnostic"] | None = None) -> None:
         self._codex_home = codex_home
+        self._catalog = catalog
+        self._catalog_models: frozenset[str] = frozenset()
+        self._catalog_dir: tempfile.TemporaryDirectory[str] | None = None
         self._proc: subprocess.Popen[str] | None = None
         self._reader: threading.Thread | None = None
         self._stderr_reader: threading.Thread | None = None
@@ -121,8 +173,27 @@ class JsonRpcSession:
 
         ensure_codex_home(self._codex_home)
 
+        command = codex_app_server_command()
+        catalog_path = None
+        timeout = initialize_timeout or REQUEST_TIMEOUT
+        deadline = time.monotonic() + timeout
+        if self._catalog is not None:
+            # A managed "current" directory can switch between launches.
+            # Keep the CLI that supplied this catalog for the whole session.
+            if os.path.isabs(command[0]) and Path(command[0]).parent.is_symlink():
+                command[0] = str(Path(command[0]).parent.resolve() / Path(command[0]).name)
+            # One private directory per process. Parallel turns for the same
+            # user must neither overwrite nor remove each other's catalog.
+            self._catalog_dir = tempfile.TemporaryDirectory(prefix=".wp-models-", dir=self._codex_home)
+            catalog_path = Path(self._catalog_dir.name).resolve() / "models.json"
+            self._catalog_models = write_generation_catalog(
+                self._codex_home, catalog_path, binary=command[0],
+                bundled=self._catalog == "diagnostic", timeout=timeout,
+            )
+            command.extend(["--config", "model_catalog_json=" + json.dumps(str(catalog_path), ensure_ascii=False)])
+
         self._proc = subprocess.Popen(
-            codex_app_server_command(),
+            command,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -134,9 +205,11 @@ class JsonRpcSession:
             # been replaced (e.g. a deploy that swapped inodes).
             cwd="/",
         )
-        self._reader = threading.Thread(target=self._reader_loop, daemon=True)
+        # Pass the process directly. close() may detach it from the session
+        # before a reader has started. Each reader owns its own pipe.
+        self._reader = threading.Thread(target=self._reader_loop, args=(self._proc,), daemon=True)
         self._reader.start()
-        self._stderr_reader = threading.Thread(target=self._stderr_loop, daemon=True)
+        self._stderr_reader = threading.Thread(target=self._stderr_loop, args=(self._proc,), daemon=True)
         self._stderr_reader.start()
         self.request(
             "initialize",
@@ -147,17 +220,37 @@ class JsonRpcSession:
                 },
                 "capabilities": {
                     # The empty thread environment list is an experimental
-                    # protocol field in the qualified Codex 0.162.1 baseline.
+                    # protocol field in Codex.
                     "experimentalApi": True,
                     "optOutNotificationMethods": INITIALIZE_CAPABILITY_OPTOUTS,
                 },
             },
-            timeout=initialize_timeout or REQUEST_TIMEOUT,
+            timeout=max(0.0, deadline - time.monotonic()) if catalog_path else timeout,
         )
         self._send({"jsonrpc": "2.0", "method": "initialized"})
+        if catalog_path:
+            try:
+                reply = self.request("config/read", {"includeLayers": False}, timeout=max(0.0, deadline - time.monotonic()))
+            except JsonRpcError:
+                reply = None
+            config = reply.get("config") if isinstance(reply, dict) else None
+            if not isinstance(config, dict) or config.get("model_catalog_json") != str(catalog_path):
+                raise HttpError(
+                    "runtime_policy_rejected",
+                    "Codex did not confirm the restricted model catalog.",
+                    HTTPStatus.BAD_GATEWAY,
+                )
         return self
 
     def close(self) -> None:
+        try:
+            self._close_process()
+        finally:
+            if self._catalog_dir is not None:
+                self._catalog_dir.cleanup()
+                self._catalog_dir = None
+
+    def _close_process(self) -> None:
         with self._state_lock:
             if self._closed:
                 return
@@ -231,7 +324,19 @@ class JsonRpcSession:
                 data=error.get("data"),
             )
 
-        return response.get("result")
+        result = response.get("result")
+        if method == "thread/start" and self._catalog is not None:
+            # An unknown model can receive Codex's fallback tool metadata.
+            model = result.get("model") if isinstance(result, dict) else None
+            requested = params.get("model") if params else None
+            if (not isinstance(model, str) or model not in self._catalog_models
+                    or (requested is not None and requested != model)):
+                raise HttpError(
+                    "runtime_policy_rejected",
+                    "Codex did not confirm the selected catalog model. Refresh your connection and model list.",
+                    HTTPStatus.BAD_GATEWAY,
+                )
+        return result
 
     def wait_for_notification(
         self,
@@ -282,9 +387,8 @@ class JsonRpcSession:
                 self._set_transport_error(message)
                 raise RuntimeError(message) from exc
 
-    def _reader_loop(self) -> None:
-        proc = self._proc
-        if proc is None or proc.stdout is None:
+    def _reader_loop(self, proc: subprocess.Popen[str]) -> None:
+        if proc.stdout is None:
             self._set_transport_error("Codex app-server process is unavailable.")
             return
 
@@ -311,6 +415,8 @@ class JsonRpcSession:
         except Exception as exc:
             self._set_transport_error(f"Codex app-server transport failed: {exc}")
             return
+        finally:
+            proc.stdout.close()
 
         self._set_transport_error(self._exit_message(self._wait_for_exit(proc, timeout=5)))
 
@@ -353,11 +459,10 @@ class JsonRpcSession:
             message += f" Codex reported: {tail}"
         return message
 
-    def _stderr_loop(self) -> None:
+    def _stderr_loop(self, proc: subprocess.Popen[str]) -> None:
         # Drain the child's stderr so it can never block on a full pipe, keeping
         # only a short, printable tail for error messages.
-        proc = self._proc
-        stream = proc.stderr if proc is not None else None
+        stream = proc.stderr
         if not isinstance(stream, io.TextIOBase):
             return
         try:
@@ -477,7 +582,7 @@ def _check_app_server() -> list[dict[str, Any]]:
     label = "app-server handshake"
     started = time.time()
     home = STORAGE_ROOT / "_diagnostics"
-    session = JsonRpcSession(home)
+    session = JsonRpcSession(home, catalog="diagnostic")
     try:
         try:
             session.start(initialize_timeout=DIAGNOSTIC_HANDSHAKE_TIMEOUT)
@@ -524,7 +629,7 @@ def _check_generation_policy(session: JsonRpcSession) -> dict[str, Any]:
     return {
         **row,
         "status": "pass",
-        "detail": "approval never, read-only sandbox, no environments; "
+        "detail": "restricted model catalog, approval never, read-only sandbox, no environments, "
         + ", ".join(GENERATION_DISABLED_FEATURES)
         + " disabled",
     }
@@ -596,9 +701,8 @@ def codex_process_environment(codex_home: Path) -> dict[str, str]:
 
 def generation_thread_params(*, image_generation: bool = False) -> dict[str, Any]:
     # Read-only sandboxing alone does not isolate other users' readable files.
-    # Empty environments block native image references before file access;
-    # disabling stable environment tools also removes apply_patch. New native
-    # image generation does not need a host filesystem environment.
+    # Empty environments block native image references before file access.
+    # Native image generation does not need a host filesystem environment.
     return {
         "ephemeral": True,
         "approvalPolicy": "never",
@@ -606,6 +710,10 @@ def generation_thread_params(*, image_generation: bool = False) -> dict[str, Any
         "environments": [],
         "config": {
             "features.shell_tool": False,
+            "features.goals": False,
+            "features.send_message_to_user_async": False,
+            "tools.experimental_request_user_input.enabled": False,
+            # Retain for older CLIs. The catalog enforces the current policy.
             "features.stable_environment_tools": False,
             "features.view_image": False,
             "features.multi_agent": False,
@@ -653,7 +761,7 @@ def require_generation_policy(thread_started: Any) -> None:
     approval, sandbox_type, environments = thread_policy_echo(thread_started)
     raise HttpError(
         "runtime_policy_rejected",
-        "Codex did not apply the sidecar generation policy. Check the Codex version against the qualified release.",
+        "Codex did not apply the sidecar generation policy. Check the installed CLI and run the sidecar diagnostics.",
         HTTPStatus.BAD_GATEWAY,
         data={
             "approvalPolicy": policy_echo(approval),
@@ -684,11 +792,31 @@ def thread_feature_states(session: JsonRpcSession, thread_id: str, *, timeout: f
             raise RuntimeError("experimentalFeature/list returned no feature list.")
         for feature in data:
             if isinstance(feature, dict) and isinstance(feature.get("name"), str):
+                if feature["name"] in features:
+                    raise RuntimeError("experimentalFeature/list reported a duplicate feature.")
                 features[feature["name"]] = feature.get("enabled")
         cursor = page.get("nextCursor")
         if not cursor:
             return features
     raise RuntimeError("experimentalFeature/list did not finish within 20 pages.")
+
+
+def require_generation_thread(session: JsonRpcSession, started: Any, *, image: bool) -> str:
+    """Check the actual thread, even when the installed CLI is newer than the reference."""
+    require_generation_policy(started)
+    thread_id = require_nested_string(started, "thread", "id")
+    try:
+        features = thread_feature_states(session, thread_id, timeout=DIAGNOSTIC_POLICY_TIMEOUT)
+    except (RuntimeError, TimeoutError):
+        features = {}
+    if (any(features.get(key) is not False for key in GENERATION_DISABLED_FEATURES)
+            or features.get("image_generation") is not image):
+        raise HttpError(
+            "runtime_policy_rejected",
+            "Codex did not confirm the requested generation features. Run the sidecar diagnostics.",
+            HTTPStatus.BAD_GATEWAY,
+        )
+    return thread_id
 
 
 def policy_echo(value: Any) -> str | None:
@@ -705,8 +833,8 @@ def now_timestamp() -> int:
 
 
 @contextmanager
-def app_server_session(codex_home: Path) -> Any:
-    session = JsonRpcSession(codex_home)
+def app_server_session(codex_home: Path, *, generation: bool = False) -> Any:
+    session = JsonRpcSession(codex_home, catalog="generation" if generation else None)
     try:
         session.start()
         yield session
@@ -854,7 +982,7 @@ class RuntimeState:
             json_instruction = "Return only valid JSON. Do not include Markdown code fences or surrounding commentary."
             system_instruction = f"{system_instruction}\n\n{json_instruction}" if system_instruction else json_instruction
 
-        with app_server_session(codex_home) as session:
+        with app_server_session(codex_home, generation=True) as session:
             thread_params = generation_thread_params()
             if model:
                 thread_params["model"] = model
@@ -862,19 +990,18 @@ class RuntimeState:
                 thread_params["developerInstructions"] = system_instruction
 
             thread_started = session.request("thread/start", thread_params, timeout=REQUEST_TIMEOUT)
-            require_generation_policy(thread_started)
-            thread_id = require_nested_string(thread_started, "thread", "id")
+            thread_id = require_generation_thread(session, thread_started, image=False)
             turn_input: list[dict[str, Any]] = []
             if input_text:
                 turn_input.append({"type": "text", "text": input_text})
             turn_input.extend(input_images)
 
+            # Inherit the model already checked on thread/start. A turn-level
+            # override would introduce an unchecked second selection.
             turn_payload: dict[str, Any] = {
                 "threadId": thread_id,
                 "input": turn_input,
             }
-            if model:
-                turn_payload["model"] = model
             if reasoning_effort:
                 turn_payload["effort"] = reasoning_effort
             if (
@@ -1011,7 +1138,7 @@ class RuntimeState:
         request_id = optional_string(payload.get("requestId")) or str(uuid.uuid4())
         system_instruction = optional_string(payload.get("systemInstruction"))
 
-        with app_server_session(codex_home) as session:
+        with app_server_session(codex_home, generation=True) as session:
             capabilities_payload = session.request(
                 "modelProvider/capabilities/read",
                 {},
@@ -1031,8 +1158,7 @@ class RuntimeState:
                 thread_params["developerInstructions"] = system_instruction
 
             thread_started = session.request("thread/start", thread_params, timeout=REQUEST_TIMEOUT)
-            require_generation_policy(thread_started)
-            thread_id = require_nested_string(thread_started, "thread", "id")
+            thread_id = require_generation_thread(session, thread_started, image=True)
             image_prompt = build_image_generation_prompt(prompt)
             deadline = time.monotonic() + TURN_TIMEOUT
             started = session.request(

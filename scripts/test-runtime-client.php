@@ -114,7 +114,7 @@ $codex_reply = array(
 		array(
 			'error' => array(
 				'code'    => 'runtime_policy_rejected',
-				'message' => 'Codex did not apply the sidecar generation policy. Check the Codex version against the qualified release.',
+				'message' => 'Codex did not apply the sidecar generation policy. Check the installed CLI and run the sidecar diagnostics.',
 				'data'    => array( 'approvalPolicy' => 'never', 'sandboxType' => null, 'environmentCount' => null ),
 			),
 		)

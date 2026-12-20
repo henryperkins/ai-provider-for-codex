@@ -27,6 +27,7 @@ WordPress AI Client provider plugin for Codex text models and capability-gated C
 
 ## Current Status
 
+- [WordPress 7.2 compatibility](docs/compatibility-2026-12-20.md) covers AI 1.6.0 and MCP Adapter 0.7.4, with 0.7.3 retained for comparison. This provider cannot serve AI Workspace chat, speech, embeddings or image refinement. The [CLI and SDK review](docs/compatibility-2026-12-20.md#codex-01790-cli-and-sdks) explains the available Codex interfaces. Online verification now resolves the latest stable CLI. The last verified reference is 0.179.0.
 - v2.1.2 completed the eight-configuration local qualification matrix against the audited WordPress AI 1.4.0, MCP Adapter 0.7.0 and PHP AI Client 1.5.0 targets, with Codex stable 0.162.1. See the [retained findings and qualification report](docs/upstream-remediation-2026-10-11.md).
 - Intended-host device-code authentication, forced refresh and one WordPress text generation succeeded, with a persisted success log. Live image generation, complete production error/de-duplication coverage and reboot recovery remain unverified; the logging bridge remains.
 - Phase 1 functional cutover to the localhost runtime is complete.
@@ -50,35 +51,62 @@ WordPress AI Client provider plugin for Codex text models and capability-gated C
 - `wp --path=/path/to/site eval-file wp-content/plugins/scriptorium-ai-provider-for-codex/scripts/verify.php`
 - `python3 sidecar/scripts/test-image-generation.py`
 
-Release qualification uses local evidence; GitHub Actions is unavailable for this
-repository. Run the full verification script against disposable WordPress 7.0 and
-7.1 / MySQL 8.4 installations on PHP 7.4 and 8.3, plus Composer validation and
-PHPStan. Also check the latest WordPress AI/MCP stack and standalone PHP AI Client
-without replacing Core's bundled SDK. AI 1.4 requires WordPress 7.0.3 or newer.
-See [the local release gate](docs/local-release-gate.md) for coverage and evidence
-requirements.
-
-The audited Codex stable target is **0.162.1**. Verify the official binary's
-checksum and exercise the real sidecar JSON-RPC transport with an isolated,
-unauthenticated `CODEX_HOME`. These checks cover initialization, capability probing,
-generation-thread approval and sandbox policies, policy echo verification, disabled host-tool
-features, disabled ChatGPT Apps and account-synced Plugins, process restart, device-code protocol
-availability, and sidecar runtime diagnostics. To run them locally on Linux:
+Run the [local release gate](docs/local-release-gate.md) on Linux x86_64 or WSL
+with Docker. It records a frozen working-tree patch, checksummed inputs, test
+logs and ZIP manifests. Test sites and the database use isolated loopback.
+No existing site, GitHub Actions runner, device login or model account is needed.
 
 ```sh
-CODEX_BIN=/path/to/codex python3 sidecar/scripts/test-codex-compatibility.py --version 0.162.1
+python3 -B scripts/qualification/run.py --suite latest --browser --out "$HOME/codex-wp-latest"
+python3 -B scripts/qualification/run.py --suite release --browser --published --out "$HOME/codex-wp-release"
+python3 -B scripts/qualification/run.py --suite comparisons --out "$HOME/codex-wp-comparisons"
+python3 -B scripts/qualification/run.py --suite sdks --out "$HOME/codex-sdk-clients"
 ```
 
-The [offline tool-surface probe](sidecar/scripts/offline-tool-surface-probe/README.md)
-checks both model classes against a loopback HTTPS mock in a network-disabled
-container. It verifies text delivery, text/image thread tool surfaces, policy
-echoes and absence of Apps/Plugins traffic. Image-tool execution is outside its
-observational-only scope; image-delivery regressions use inert protocol fixtures.
+Each command needs a new output path. Use `--offline` after preparing the
+corresponding cache and images. Add `--require-all-features` to a WordPress run
+to fail on unsupported AI capabilities as well as regressions. The comparison
+command checks two earlier releases. The separate `sdks` command exercises
+the official Python and TypeScript clients against a local mock.
 
-Save the exact source revision and patch, tool versions, dependency and binary
-checksums, logs, and exit codes, including failures. Preview Codex checks are
-reported separately. These checks do not perform login or billable generation;
-intended-host authentication and generation need their own evidence.
+### Use the latest stable Codex CLI
+
+Run this from the repository on Linux x86_64 with Docker access. The optional
+`--runtime-dir` installs a private CLI and matching code-mode host only after
+the checks pass. Use a new evidence path each time.
+
+```sh
+evidence=$(mktemp -d "$HOME/codex-check.XXXXXXXX")
+python3 -B scripts/qualification/run.py --suite codex --out "$evidence/latest" \
+  --runtime-dir "$HOME/.local/share/codex-wp-runtime"
+export CODEX_BIN="$HOME/.local/share/codex-wp-runtime/current/codex"
+"$CODEX_BIN" --version
+```
+
+For a sidecar running as the same OS user, set `CODEX_BIN` to the printed
+absolute path. Use a trusted system installation if the service runs as a more
+privileged user. Repeat the command to update the pair. A failed check leaves the current selection unchanged. The online
+`codex`, `latest` and `release` suites resolve the official stable tag on
+each run. `--offline` replays the repository's verified reference, currently
+**0.179.0**, without changing the installed CLI. A version difference produces
+a diagnostic warning. The sidecar refuses a turn if the installed CLI cannot
+confirm the requested policy.
+
+On Windows x64, verify the installed native pair against the current official
+release and run credential-free app-server checks from PowerShell.
+
+```powershell
+$env:CODEX_BIN = (Get-Command codex.exe).Source
+python -B sidecar/scripts/test-codex-compatibility.py --latest-windows
+```
+
+The [offline probe](sidecar/scripts/offline-tool-surface-probe/README.md)
+checks model-facing tools on text and image threads. A separate test invokes
+Codex's native image tool with a fixed loopback PNG. The latest-stack and
+release runs also exercise the installed provider and sidecar over HTTP.
+All use synthetic identities and isolated services. Save the source snapshot,
+version and digest records, logs and exit codes. Intended-host authentication
+and live generation need separate evidence.
 
 Generation honors the consumer's SDK request timeout and redirect limit. Explicit
 SDK options take precedence over the provider timeout filter; absent options keep

@@ -7,8 +7,29 @@ It wraps `codex app-server`, stores per-user ChatGPT/Codex auth state on disk, a
 ## Requirements
 
 - Python 3.11+
-- `codex` installed and available on the host (this release is qualified against **0.162.1**; another release can be refused at app-server launch or at thread start, see below)
+- the latest stable `codex` CLI and its matching code-mode host. The current verification reference is **0.179.0**.
 - a host that can run a local service or daemon
+
+## Updating Codex
+
+Set `CODEX_BIN` to the latest stable CLI on the sidecar host. For Linux x86_64,
+the source checkout includes a verifier that resolves the official GitHub
+stable release, verifies both archives and tests the actual binaries with
+loopback fixtures. Run it as an unprivileged user with Docker access.
+
+```sh
+evidence=$(mktemp -d "$HOME/codex-check.XXXXXXXX")
+python3 -B scripts/qualification/run.py --suite codex --out "$evidence/latest" \
+  --runtime-dir "$HOME/.local/share/codex-wp-runtime"
+```
+
+For a sidecar running as that user, set `CODEX_BIN` to the absolute path
+printed on success. Repeat the command to update. The `current` symlink
+moves only after the checks pass. Keep the runtime and its parents protected
+from writes by less privileged users. Use a trusted system installation for
+a system service running under another account. A service started with a
+new environment needs a restart. The sidecar never downloads CLI updates
+during WordPress requests.
 
 ## Recommended Quick Start
 
@@ -30,19 +51,20 @@ It wraps `codex app-server`, stores per-user ChatGPT/Codex auth state on disk, a
 - `CODEX_RUNTIME_TURN_TIMEOUT` default: `300` (wall-clock budget from `turn/start` through turn completion, rather than a fresh timeout between events)
 - `CODEX_RUNTIME_LOGIN_TIMEOUT` default: `1800`
 
-### Generation Isolation (Three Layers)
+### Generation isolation
 
-The sidecar protects user auth and the host through three defensive layers:
+The sidecar applies the following controls to generation.
 
 1. **Process environment:** Codex child processes receive only `PATH`, `PATHEXT`, `SYSTEMROOT`, `WINDIR`, the CA trust paths `SSL_CERT_FILE`, `SSL_CERT_DIR` and `CODEX_CA_CERTIFICATE`, and the proxy settings `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY` (in any letter case) when present, plus `CODEX_HOME`, `HOME` and `USERPROFILE` set to the user's directory. Provider keys, sidecar tokens, database credentials and every other variable are not forwarded. If the host requires a private CA or reaches `chatgpt.com` through a proxy, set those variables in the sidecar's environment; Codex honors them by default.
 2. **Process features:** The sidecar launches `codex app-server --disable apps --disable plugins`. This prevents generations from accessing account-backed ChatGPT Apps connectors or downloading and executing plugin-declared MCP servers on the host. The `--disable` flag fails closed on unrecognized feature flags.
-3. **Thread policy:** Every generation thread enforces `approvalPolicy: "never"`, `sandbox: "read-only"`, and `environments: []`. It disables shell tools, environment tools (`apply_patch`), local image viewing, multi-agent execution, and web search. Native image generation is enabled only on image threads when advertised by Codex. The empty environment selection requires `experimentalApi` and is qualified against Codex 0.162.1. If Codex does not echo this exact policy on `thread/start`, the sidecar refuses to start the turn (HTTP 502 `runtime_policy_rejected`).
+3. **Model tools.** Before generation the scoped CLI runs `debug models`. The sidecar keeps model identities and metadata in a private, per-session catalog. It clears patch support, tool discovery and experimental tool opt-ins. It passes the path via `model_catalog_json`, confirms the path with `config/read` and checks the selected model. The temporary directory is removed on session close. Login and account snapshots retain the regular catalog.
+4. **Thread policy.** Each ephemeral thread must echo `approvalPolicy: "never"`, `sandbox.type: "readOnly"` and `environments: []`. The sidecar checks disabled features for that thread before starting a turn. Native image generation must be disabled for text and enabled for image turns only after the capability check. Unconfirmed policies fail with HTTP 502 `runtime_policy_rejected`.
 
 On timeout, the sidecar attempts `turn/interrupt` for up to five seconds, closes the process, and returns HTTP 504 `request_timeout` without partial output. The default 300-second turn budget stays below the WordPress-side 360-second generation fallback. Setup and post-turn account reads have separate RPC budgets; explicit consumer timeouts and hosting deadlines still apply.
 
 ### Host Configuration And Diagnostics
 
-On the qualified baseline with no externally configured tools, built-in model tools cannot read host files or launch host commands under this policy. Codex itself still reads authentication and writes runtime state and generated artifacts.
+The offline probe inspects offered tools in captured model requests. It found no shell, patch, tool-search or local image viewing tools in the tested catalog. Codex itself still reads authentication and writes runtime state and generated artifacts.
 
 The host must not define MCP servers, hooks or plugin marketplaces in any Codex configuration layer. Such MCP servers and enabled, trusted or managed hooks run as ordinary processes under the sidecar's OS account, outside the per-thread policy. This includes system configuration (`/etc/codex/` on Unix or `%ProgramData%\\OpenAI\\Codex\\` on Windows), user configuration and any applicable managed or project configuration. `--disable plugins` removes account-synced plugins; it does not suppress separately configured MCP servers or hooks.
 
@@ -50,7 +72,7 @@ Per-user directories should contain authentication and Codex runtime state only.
 
 If `codex app-server` exits while starting (for example because the installed release does not know the `apps` or `plugins` feature flag), the error returned to WordPress and the diagnostics `app-server handshake` row include the last lines Codex wrote to stderr, and the sidecar prints the same line to its own stderr (the service journal).
 
-The other new diagnostics rows check the installed CLI against **0.162.1** and verify the echoed generation policy and disabled features on an unauthenticated ephemeral thread. Diagnostics are explicit, administrator-triggered probes; passive status reads remain health checks only. Restart the sidecar after updating its source or Codex version.
+Diagnostics compare the installed CLI to the last verified reference, **0.179.0**. Version drift is a warning. The policy check uses the bundled catalog in an unauthenticated ephemeral thread. Only an administrator action runs these checks. Passive status reads use health checks only.
 
 Per-user directories separate state under one OS account; they are not an OS isolation boundary. Separate service accounts or filesystem confinement are needed for that boundary.
 
