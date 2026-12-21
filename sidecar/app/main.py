@@ -216,7 +216,7 @@ class JsonRpcSession:
             {
                 "clientInfo": {
                     "name": "codex-wp-sidecar",
-                    "version": "2.1.4",
+                    "version": "2.1.5",
                 },
                 "capabilities": {
                     # The empty thread environment list is an experimental
@@ -652,7 +652,7 @@ def run_diagnostics() -> dict[str, Any]:
 
 
 def _server_identity() -> dict[str, Any]:
-    return {"service": "codex-wp-sidecar", "version": "2.1.4"}
+    return {"service": "codex-wp-sidecar", "version": "2.1.5"}
 
 
 def ensure_storage_root() -> None:
@@ -1632,7 +1632,7 @@ STATE = RuntimeState()
 
 
 class RuntimeHandler(BaseHTTPRequestHandler):
-    server_version = "CodexWPSidecar/2.1.4"
+    server_version = "CodexWPSidecar/2.1.5"
 
     def do_GET(self) -> None:  # noqa: N802
         self._dispatch()

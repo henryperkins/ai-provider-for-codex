@@ -4,7 +4,7 @@ Tags: ai, codex, wordpress-ai-client
 Requires at least: 7.0
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.1.4
+Stable tag: 2.1.5
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -16,7 +16,7 @@ Scriptorium AI Provider for Codex adds a `codex` provider to the WordPress AI Cl
 
 Text models accept image inputs for tasks such as alt text. The separate `codex-image` model becomes available only when the connected user's runtime reports image-generation support. It generates images from text. It does not edit reference images or support masks or variations.
 
-With WordPress AI 1.6, use a connector that supports the requested capability for text to speech, embeddings and AI Workspace chat. General chat requires an output-token limit and site chat requires function calling. This provider offers neither option. Content Classification can use its language-model method with Codex.
+With WordPress AI 1.6, Codex supports language-model content classification. AI Workspace chat, text to speech and embedding-based classification remain unavailable. General Chat requires an enforceable output limit and Site Chat also requires function calling.
 
 This plugin is intended for self-managed environments that can run a local service. It is not intended for shared hosting or managed hosts that cannot run background processes.
 
@@ -120,6 +120,8 @@ This plugin stores the following data in WordPress:
 * pending device-code session metadata
 * each user's preferred model selection
 
+When WordPress AI Request Logging is enabled, log entries can contain prompt and response previews. The `wpai_request_log_context` filter receives the entry before storage. Callbacks can see previews even when the logging settings omit them from the database.
+
 This plugin stores the following data outside WordPress in the local sidecar storage directory, typically under `/var/lib/codex-wp/users/<wp_user_id>/`:
 
 * per-user Codex auth files such as `auth.json`
@@ -133,6 +135,11 @@ The sidecar is designed for localhost-only communication between WordPress and t
 Support is limited to documented, self-managed environments that can run the local sidecar runtime and the `codex` CLI on the same host as WordPress.
 
 == Changelog ==
+
+= 2.1.5 =
+* Restrict the per-session Codex model catalog and check the selected model and tool policy before generation.
+* Update runtime diagnostics and compatibility checks for Codex CLI 0.179.0.
+* Pass Codex request context through WordPress AI's logging filter so consuming plugins can correlate their requests.
 
 = 2.1.4 =
 * Harden sidecar generation sessions: minimal child-process environment, explicit approval/sandbox/tool policies, ChatGPT Apps and account-synced Plugins disabled for sidecar-owned Codex processes.
