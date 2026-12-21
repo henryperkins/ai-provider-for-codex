@@ -3083,7 +3083,7 @@ require_once ABSPATH . 'wp-admin/includes/user.php';
 							[
 								'ok'      => false,
 								'service' => 'codex-wp-sidecar',
-								'version' => '2.1.5',
+								'version' => '2.1.6',
 								'checks'  => [
 									[ 'id' => 'codex_cli', 'label' => 'Codex CLI', 'status' => 'fail', 'detail' => 'codex not found' ],
 									[ 'id' => 'python_version', 'label' => 'Python runtime', 'status' => 'pass', 'detail' => 'Python 3.11.6' ],
@@ -3118,7 +3118,7 @@ require_once ABSPATH . 'wp-admin/includes/user.php';
 							[
 								'ok'      => false,
 								'service' => 'codex-wp-sidecar',
-								'version' => '2.1.5',
+								'version' => '2.1.6',
 								'checks'  => [
 									[ 'id' => 'user_config_overrides', 'label' => 'No per-user Codex configuration', 'status' => 'warn', 'detail' => '/var/lib/codex-wp/users/3/config.toml' ],
 									[ 'id' => 'python_version', 'label' => 'Python runtime', 'status' => 'pass', 'detail' => 'Python 3.11.6' ],

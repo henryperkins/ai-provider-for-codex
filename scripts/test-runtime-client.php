@@ -287,7 +287,7 @@ foreach ( array( array( '', 502, 'Bad Gateway' ), array( '<html>A timeout occurr
 }
 
 // Successful HTTP alone must not establish sidecar identity or a passing diagnostic.
-$codex_valid_diagnostics = array( 'service' => 'codex-wp-sidecar', 'version' => '2.1.5', 'ok' => true, 'checks' => array() );
+$codex_valid_diagnostics = array( 'service' => 'codex-wp-sidecar', 'version' => '2.1.6', 'ok' => true, 'checks' => array() );
 foreach ( array( 'python_version', 'codex_cli', 'storage_root', 'user_config_overrides', 'codex_version', 'app_server', 'generation_policy' ) as $id ) {
 	$codex_valid_diagnostics['checks'][] = array( 'id' => $id, 'label' => $id, 'status' => 'pass', 'detail' => 'fixture' );
 }

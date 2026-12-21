@@ -186,7 +186,7 @@ Response shape:
 {
   "ok": true,
   "service": "codex-wp-sidecar",
-  "version": "2.1.5",
+  "version": "2.1.6",
   "codexBin": "/usr/local/bin/codex"
 }
 ```

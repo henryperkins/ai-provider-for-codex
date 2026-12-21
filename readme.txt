@@ -4,7 +4,7 @@ Tags: ai, codex, wordpress-ai-client
 Requires at least: 7.0
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.1.5
+Stable tag: 2.1.6
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -145,6 +145,16 @@ The sidecar is designed for localhost-only communication between WordPress and t
 Support is limited to documented, self-managed environments that can run the local sidecar runtime and the `codex` CLI on the same host as WordPress.
 
 == Changelog ==
+
+= 2.1.6 =
+* Add capability-gated General and Site chat for WordPress AI 1.6. Site chat uses reviewed WordPress abilities and requires approval for proposed changes. Stock Codex 0.179.0 supports Workspace on account-listed gpt-5.5 with the model-default output policy explicitly selected by an administrator.
+* Bind verified workflow capabilities to the linked ChatGPT account and workspace, serialize local connection updates, and reject responses when the connection or authorization changes.
+* Permit final text answers in structured Site decisions and replay validated summaries of compacted search and read results across turns.
+* Serialize concurrent Workspace turns for each conversation, preserve scope isolation, and reject oversized first-round input without saving it or consuming a pending follow-up. Count role prefixes and separators in the 1 MiB UTF-8 input limit.
+* Preserve distinct authentication, access, size, invalid JSON and runtime policy errors. Record one correlated private generation outcome after Workspace decision and authorization checks.
+* Keep request-log previews and raw errors out of context callbacks. Provide a metadata-only action for authentication and model availability refusals before generation.
+* Bind image-edit intent to its original reference and authorization. Reference-image editing requires a verified edit-only operation and is unavailable on stock Codex 0.179.0.
+* Update the plugin and bundled sidecar together, then refresh account status to obtain version 2 workflow evidence.
 
 = 2.1.5 =
 * Restrict the per-session Codex model catalog and check the selected model and tool policy before generation.
