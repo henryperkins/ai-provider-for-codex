@@ -31,6 +31,24 @@ trait LocalRuntimeModelTrait {
 	}
 
 	/**
+	 * Let local observers count preflight refusals separately from generation
+	 * attempts. No account, model, prompt or exception is sent to the hook.
+	 */
+	private static function notify_preflight_rejection( string $kind, string $reason ): void {
+		try {
+			/**
+			 * Fires when model authorization or catalog validation fails before generation.
+			 *
+			 * @param string $kind   Text or image.
+			 * @param string $reason authentication_required or model_unavailable.
+			 */
+			do_action( 'codex_provider_preflight_rejected', $kind, $reason );
+		} catch ( \Throwable $exception ) {
+			// A diagnostic observer must never replace the original refusal.
+		}
+	}
+
+	/**
 	 * Creates a runtime exception without tripping output sniffs.
 	 *
 	 * @param string $message Plain-text exception message.

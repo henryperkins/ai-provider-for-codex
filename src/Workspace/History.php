@@ -48,7 +48,6 @@ final class History {
 		}
 
 		$projected     = array();
-		$bytes         = 0;
 		$pending_calls = array();
 
 		foreach ( $messages as $message ) {
@@ -131,7 +130,7 @@ final class History {
 						return self::history_error( 'workspace_orphaned_history', __( 'The Workspace history contains an orphaned tool result.', 'scriptorium-ai-provider-for-codex' ) );
 					}
 
-					$envelope = self::project_tool_result( $response->getResponse() );
+					$envelope = self::project_tool_result( $response->getResponse(), $response_name );
 
 					if ( is_wp_error( $envelope ) ) {
 						return $envelope;
@@ -165,18 +164,6 @@ final class History {
 				continue;
 			}
 
-			foreach ( $parts as $projected_part ) {
-				$bytes += strlen( (string) $projected_part->getText() );
-
-				if ( $bytes > self::MAX_INPUT_BYTES ) {
-					return new WP_Error(
-						'workspace_input_too_large',
-						__( 'The Workspace input exceeds the 1 MiB byte limit.', 'scriptorium-ai-provider-for-codex' ),
-						array( 'status' => 413 )
-					);
-				}
-			}
-
 			$projected[] = $is_model ? new ModelMessage( $parts ) : new UserMessage( $parts );
 		}
 
@@ -184,16 +171,53 @@ final class History {
 			return self::history_error( 'workspace_orphaned_history', __( 'The Workspace history ends with an unanswered tool call.', 'scriptorium-ai-provider-for-codex' ) );
 		}
 
-		return $projected;
+		return strlen( self::flatten( $projected ) ) > self::MAX_INPUT_BYTES ? self::input_error() : $projected;
+	}
+
+	/**
+	 * Flattens a prompt to the runtime text input field.
+	 *
+	 * @param array<int,Message> $prompt Prompt messages.
+	 * @return string
+	 */
+	public static function flatten( array $prompt ): string {
+		$lines = [];
+
+		foreach ( $prompt as $message ) {
+			$parts = [];
+
+			foreach ( $message->getParts() as $part ) {
+				if ( null !== $part->getText() ) {
+					$parts[] = $part->getText();
+				}
+			}
+
+			if ( [] === $parts ) {
+				continue;
+			}
+
+			$lines[] = strtoupper( $message->getRole()->value ) . ': ' . implode( "\n", $parts );
+		}
+
+		return implode( "\n\n", $lines );
+	}
+
+	public static function input_error(): WP_Error {
+		return new WP_Error(
+			'workspace_input_too_large',
+			__( 'The Workspace input exceeds the 1 MiB byte limit.', 'scriptorium-ai-provider-for-codex' ),
+			array( 'status' => 413 )
+		);
 	}
 
 	/**
 	 * Validates and minimizes a tool-result envelope for replay.
 	 *
-	 * @param mixed $payload Tool response payload.
+	 * @param mixed  $payload Tool response payload.
+	 * @param string $name    Function paired with this response.
 	 * @return array<string,mixed>|WP_Error
 	 */
-	private static function project_tool_result( $payload ) {
+	private static function project_tool_result( $payload, string $name ) {
 		if ( ! is_array( $payload ) || ! isset( $payload['wp_tool_result'] ) || ! is_array( $payload['wp_tool_result'] ) ) {
 			return self::history_error( 'workspace_invalid_history', __( 'The Workspace history contains an invalid tool result envelope.', 'scriptorium-ai-provider-for-codex' ) );
 		}
@@ -203,7 +227,9 @@ final class History {
 		$round    = isset( $envelope['round'] ) && is_int( $envelope['round'] ) ? $envelope['round'] : 0;
 		$status   = isset( $envelope['status'] ) && is_string( $envelope['status'] ) ? $envelope['status'] : '';
 
-		if ( '' === $ability || ! in_array( $ability, ToolSet::reviewed_names(), true ) || $round < 1 || ! in_array( $status, array( 'success', 'error', 'denied' ), true ) ) {
+		if ( '' === $ability || ! class_exists( 'WP_AI_Client_Ability_Function_Resolver' )
+			|| \WP_AI_Client_Ability_Function_Resolver::function_name_to_ability_name( $name ) !== $ability
+			|| $round < 1 || ! in_array( $status, array( 'success', 'error', 'denied' ), true ) ) {
 			return self::history_error( 'workspace_invalid_history', __( 'The Workspace history contains an invalid tool result envelope.', 'scriptorium-ai-provider-for-codex' ) );
 		}
 
@@ -225,23 +251,21 @@ final class History {
 		$provenance = isset( $envelope['provenance'] ) && is_array( $envelope['provenance'] ) ? $envelope['provenance'] : array();
 		$requested  = isset( $provenance['requested_by'] ) && is_array( $provenance['requested_by'] ) ? $provenance['requested_by'] : array();
 		$site       = isset( $provenance['site'] ) && is_string( $provenance['site'] ) ? $provenance['site'] : '';
-		$user_id    = isset( $requested['user_id'] ) ? (int) $requested['user_id'] : 0;
+		$user_id    = $requested['user_id'] ?? null;
 		$current    = function_exists( 'get_current_user_id' ) ? (int) get_current_user_id() : 0;
 		$home       = function_exists( 'home_url' ) ? (string) home_url() : '';
 
 		if (
-			'wordpress_site_content' !== (string) ( $provenance['source'] ?? '' )
-			|| 'untrusted' !== (string) ( $provenance['trust'] ?? '' )
-			|| ( '' !== $home && $site !== $home )
-			|| ( $current > 0 && $user_id !== $current )
-			|| ! array_key_exists( 'data', $envelope )
+			'wordpress_site_content' !== ( $provenance['source'] ?? '' )
+			|| 'untrusted' !== ( $provenance['trust'] ?? '' )
+			|| '' === $home || $site !== $home
+			|| $current <= 0 || $user_id !== $current
+			|| array_key_exists( 'data', $envelope ) === array_key_exists( 'retrieval', $envelope )
 		) {
 			return self::history_error( 'workspace_stale_history', __( 'The Workspace history contains stale or cross-user tool data.', 'scriptorium-ai-provider-for-codex' ) );
 		}
 
-		$data = self::sanitize_data( $envelope['data'] );
-
-		return array(
+		$result = array(
 			'ability'    => $ability,
 			'round'      => $round,
 			'status'     => $status,
@@ -251,8 +275,65 @@ final class History {
 				'trust'        => 'untrusted',
 				'requested_by' => array( 'user_id' => $user_id ),
 			),
-			'data'       => $data,
 		);
+
+		if ( array_key_exists( 'data', $envelope ) ) {
+			$result['data'] = self::sanitize_data( $envelope['data'] );
+			return $result;
+		}
+
+		$summary = self::retrieval_summary( $ability, $envelope['retrieval'] );
+		if ( null === $summary ) {
+			return self::history_error( 'workspace_invalid_history', __( 'The Workspace retrieval summary is invalid.', 'scriptorium-ai-provider-for-codex' ) );
+		}
+		$result['retrieval'] = $summary;
+		return $result;
+	}
+
+	/**
+	 * AI 1.6 replaces older search/read bodies with counts. Never replay its
+	 * localized note or extra fields as instructions or as retrieved content.
+	 *
+	 * @param string $ability Reviewed ability name.
+	 * @param mixed  $summary Stored retrieval summary.
+	 * @return array<string,mixed>|null
+	 */
+	private static function retrieval_summary( string $ability, $summary ): ?array {
+		$kinds = array( 'ai/search-content' => 'search', 'ai/read-content-bodies' => 'read' );
+		if ( ! isset( $kinds[ $ability ] ) || ! is_array( $summary ) || $kinds[ $ability ] !== ( $summary['kind'] ?? null ) ) {
+			return null;
+		}
+
+		// AI 1.6 flattens the query and adds an ellipsis after 120 characters.
+		$query = $summary['query'] ?? null;
+		if ( ! is_string( $query ) || 1 !== preg_match( '/^.{0,120}…?$/uD', $query ) ) {
+			return null;
+		}
+
+		$clean = array( 'kind' => $summary['kind'], 'query' => $query );
+		foreach ( array( 'requested', 'examined', 'returned', 'withheld' ) as $key ) {
+			if ( ! array_key_exists( $key, $summary ) ) {
+				return null;
+			}
+			$value = $summary[ $key ];
+			if ( null !== $value && ( ! is_int( $value ) || $value < 0 ) ) {
+				return null;
+			}
+			$clean[ $key ] = $value;
+		}
+
+		if ( null === $clean['returned'] ) {
+			return null;
+		}
+		if ( 'read' === $clean['kind'] ) {
+			if ( '' !== $query || null === $clean['requested'] || $clean['requested'] < $clean['returned']
+				|| null !== $clean['examined'] || null !== $clean['withheld'] ) {
+				return null;
+			}
+		} elseif ( null !== $clean['requested'] ) {
+			return null;
+		}
+		return $clean;
 	}
 
 	/**

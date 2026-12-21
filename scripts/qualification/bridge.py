@@ -72,6 +72,14 @@ class WorkspaceBackend(delivery.DeliveryBackend):
             return [assistant_message(GENERAL_TEXT)]
         decision = ({"name": "", "arguments": "{}", "text": SITE_TEXT} if observed["tool_results"]
                     else {"name": SITE_FUNCTION, "arguments": "{}", "text": ""})
+        schema = observed["schema"]
+        if (schema.get("type") != "object" or set(schema["required"]) != set(decision)
+                or set(schema["properties"]) != set(decision) or schema.get("additionalProperties") is not False):
+            raise ValueError("Unexpected decision object schema")
+        for key, value in decision.items():
+            rule = schema["properties"][key]
+            if rule.get("type") != "string" or not isinstance(value, str) or ("enum" in rule and value not in rule["enum"]):
+                raise ValueError(f"The scripted Site response violates the forwarded schema for {key}")
         return [assistant_message(json.dumps(decision))]
 
 
@@ -98,7 +106,7 @@ def verify_workspace(rows, model):
             continue
         names = ((schema.get("properties") or {}).get("name") or {}).get("enum") or []
         if (schema.get("required") != ["name", "arguments", "text"] or schema.get("additionalProperties") is not False
-                or SITE_FUNCTION not in names or observed["tool_results"] > 1):
+                or "" not in names or SITE_FUNCTION not in names or observed["tool_results"] > 1):
             raise ValueError("The Site decision schema or history did not reach the model intact")
         sequence.append("site-answer" if observed["tool_results"] else "site-call")
     if sequence != ["general", "general-follow-up", "site-call", "site-answer"]:

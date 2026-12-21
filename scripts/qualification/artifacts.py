@@ -90,6 +90,7 @@ def freeze(temp, out):
     )] + [Path("docs/compatibility-2026-12-20.md")] + [Path(name) for name in (
         # Workspace and image editing candidate files, named one by one until committed.
         "src/Workspace/DecisionCodec.php", "src/Workspace/History.php", "src/Workspace/Integration.php",
+        "src/Workspace/ConversationLock.php", "src/Workspace/InputTooLarge.php", "src/Workspace/RequestAttempt.php",
         "src/Workspace/ModelClient.php", "src/Workspace/Policy.php", "src/Workspace/Round.php", "src/Workspace/ToolSet.php",
         "src/Provider/WorkflowCapabilities.php", "src/Provider/ImageEditing.php", "src/Provider/LegacyImageGenerationAbility.php",
         "src/Models/ImageReference.php", "src/Models/ImageReferenceException.php",

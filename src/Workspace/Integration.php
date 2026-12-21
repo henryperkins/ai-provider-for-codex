@@ -50,7 +50,7 @@ final class Integration {
 	 * @return mixed
 	 */
 	public static function dispatch( $prior, $request, $route, $handler ) {
-		if ( null !== $prior || self::$dispatching ) {
+		if ( null !== $prior ) {
 			return $prior;
 		}
 
@@ -100,6 +100,41 @@ final class Integration {
 			return $prior;
 		}
 
+		// MySQL permits recursive GET_LOCK on one connection. Never let a
+		// nested turn bypass the guard and run the upstream controller.
+		if ( self::$dispatching ) {
+			return ConversationLock::busy();
+		}
+
+		$id = (string) $request->get_param( 'conversation_id' );
+		if ( '' === $id ) {
+			$id = (string) $request->get_param( 'new_conversation_id' );
+		}
+		$lock = new ConversationLock( $id );
+		if ( ! $lock->acquire() ) {
+			return ConversationLock::busy();
+		}
+		try {
+			$result = self::dispatch_turn( $request, $user_id, $scope, $controller_class );
+			if ( null === $result && '' !== $id ) {
+				// Core still owns the callback on provider fallback.
+				$lock->release_after_callback( $request );
+				$lock = null;
+			}
+			return $result;
+		} finally {
+			if ( null !== $lock ) {
+				$lock->release();
+			}
+		}
+	}
+
+	/**
+	 * Runs under the conversation lock until the controller has saved its result.
+	 *
+	 * @return mixed Null delegates to the original WordPress callback.
+	 */
+	private static function dispatch_turn( WP_REST_Request $request, int $user_id, string $scope, string $controller_class ) {
 		// The upstream controller changes the stored conversation scope even
 		// when model selection or generation fails. Guard continuations before
 		// any provider or capability decision can fall through to that route.
@@ -111,11 +146,11 @@ final class Integration {
 
 		$developer = self::developer_model_config();
 		if ( '' !== $developer['provider'] && 'codex' !== $developer['provider'] ) {
-			return $prior;
+			return null;
 		}
 		$capabilities = WorkflowCapabilities::for_user( $user_id );
 		if ( '' === $developer['provider'] && ! WorkflowCapabilities::is_valid( $capabilities ) ) {
-			return $prior;
+			return null;
 		}
 
 		foreach ( array( 'new_conversation_id', 'turn_id' ) as $uuid_param ) {
@@ -150,8 +185,10 @@ final class Integration {
 			return $round;
 		}
 
-		if ( ! interface_exists( 'WordPress\\AI\\Experiments\\AI_Workspace\\Model_Client_Interface' ) ) {
-			return $prior;
+		// Reject an oversized message before the runner can consume a pending
+		// follow-up or create a chat. The full replay is checked by ModelClient.
+		if ( ! $request->get_param( 'follow_up' ) && strlen( (string) $request->get_param( 'message' ) ) + strlen( 'USER: ' ) > History::MAX_INPUT_BYTES ) {
+			return History::input_error();
 		}
 
 		$client = new ModelClient( $round );
@@ -166,6 +203,19 @@ final class Integration {
 			$controller = new $controller_class( null, null, $client );
 
 			return $controller->run_turn( $request );
+		} catch ( InputTooLarge $exception ) {
+			// AI 1.6 clears this flag before the first round. Restore only that
+			// flag, on the same conversation, if the turn never started.
+			if ( ! empty( $conversation_guard['follow_up_owed'] ) ) {
+				$store = new \WordPress\AI\Experiments\AI_Workspace\Conversation_Store();
+				$saved = $store->get( $conversation_guard['id'], $user_id );
+				if ( null !== $saved && $scope === $saved['scope'] && $saved['messages'] === $conversation_guard['messages']
+					&& $saved['entries'] === $conversation_guard['entries'] && empty( $saved['follow_up_owed'] ) ) {
+					$saved['follow_up_owed'] = true;
+					$store->save( $saved );
+				}
+			}
+			return History::input_error();
 		} catch ( \Throwable $exception ) {
 			return new WP_Error(
 				'workspace_generation_failed',
@@ -278,13 +328,13 @@ final class Integration {
 	 * @param WP_REST_Request $request REST request.
 	 * @param int             $user_id Current user ID.
 	 * @param string          $scope   Requested scope.
-	 * @return true|WP_Error
+	 * @return array<string,mixed>|WP_Error Original conversation or an empty array for a new chat.
 	 */
 	private static function conversation_scope_guard( WP_REST_Request $request, int $user_id, string $scope ) {
 		$conversation_id = (string) $request->get_param( 'conversation_id' );
 
 		if ( '' === $conversation_id ) {
-			return true;
+			return array();
 		}
 
 		$store        = new \WordPress\AI\Experiments\AI_Workspace\Conversation_Store();
@@ -330,7 +380,7 @@ final class Integration {
 			}
 		}
 
-		return true;
+		return $conversation;
 	}
 
 	/**

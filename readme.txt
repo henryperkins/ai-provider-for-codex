@@ -128,7 +128,9 @@ This plugin stores the following data in WordPress:
 
 WordPress AI stores Workspace conversations, proposals and imported images. This plugin does not copy them.
 
-When WordPress AI Request Logging is enabled, log entries can contain prompt and response previews. The `wpai_request_log_context` filter receives the entry before storage. Callbacks can see previews even when the logging settings omit them from the database. Workspace and image-edit entries never include previews, images or file paths. They record only the operation, user, model, duration, token usage, status and request ID.
+When WordPress AI Request Logging is enabled, ordinary text and image entries can contain prompt and response previews according to the site's content setting. The provider passes only metadata to the `wpai_request_log_context` filter. It withholds previews and error messages from both filter arguments. Workspace and image-edit entries always exclude previews, images and file paths. They record the operation, user, model, duration, token usage, final status, request ID and a fixed reason for failures.
+
+Authentication and model availability checks can reject a request before generation. Sites may count these refusals with the `codex_provider_preflight_rejected` action. It receives only the type (`text` or `image`) and reason (`authentication_required` or `model_unavailable`). The provider stores no separate audit history.
 
 This plugin stores the following data outside WordPress in the local sidecar storage directory, typically under `/var/lib/codex-wp/users/<wp_user_id>/`:
 

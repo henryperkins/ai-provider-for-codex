@@ -103,12 +103,14 @@ final class CodexImageGenerationModel extends AbstractApiBasedModel implements I
 		$site_id    = function_exists( 'get_current_blog_id' ) ? (int) get_current_blog_id() : 1;
 
 		if ( $wp_user_id <= 0 ) {
+			self::notify_preflight_rejection( 'image', 'authentication_required' );
 			throw self::runtime_exception( esc_html__( 'Codex image generation requires a logged-in WordPress user.', 'scriptorium-ai-provider-for-codex' ) );
 		}
 
 		$connection = ConnectionRepository::get_for_user( $wp_user_id );
 
 		if ( ! $connection || ConnectionRepository::is_expired( $connection ) ) {
+			self::notify_preflight_rejection( 'image', 'authentication_required' );
 			throw self::runtime_exception( esc_html__( 'Connect a Codex account before requesting image generation.', 'scriptorium-ai-provider-for-codex' ) );
 		}
 
@@ -119,6 +121,7 @@ final class CodexImageGenerationModel extends AbstractApiBasedModel implements I
 			ModelCatalogState::IMAGE_MODEL_ID !== $model_id
 			|| ! in_array( $model_id, $catalog['image_model_ids'], true )
 		) {
+			self::notify_preflight_rejection( 'image', 'model_unavailable' );
 			throw self::runtime_exception( esc_html__( 'Your linked Codex account does not currently report image generation support.', 'scriptorium-ai-provider-for-codex' ) );
 		}
 

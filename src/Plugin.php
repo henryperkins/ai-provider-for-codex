@@ -15,6 +15,7 @@ use AIProviderForCodex\Admin\ConnectorsIntegration;
 use AIProviderForCodex\Admin\SiteSettings;
 use AIProviderForCodex\Admin\UserConnectionPage;
 use AIProviderForCodex\Database\Installer;
+use AIProviderForCodex\Logging\RequestLogWriter;
 use AIProviderForCodex\Provider\ImageEditing;
 use AIProviderForCodex\Provider\ModelCatalogState;
 use AIProviderForCodex\REST\ConnectController;
@@ -68,6 +69,7 @@ final class Plugin {
 		add_filter( 'wp_ability_validate_input', [ ImageEditing::class, 'validate_ability_input' ], 10, 3 );
 		add_filter( 'wp_register_ability_args', [ ImageEditing::class, 'guard_legacy_ability_registration' ], PHP_INT_MAX, 2 );
 		add_filter( 'wpai_image_generation_prompt_builder', [ ImageEditing::class, 'bind_prompt_builder' ], PHP_INT_MAX, 3 );
+		add_action( 'wp_ai_client_before_generate_result', [ RequestLogWriter::class, 'claim_generation' ], 11 );
 		add_filter( 'rest_dispatch_request', [ Integration::class, 'dispatch' ], 10, 4 );
 		add_action( 'admin_enqueue_scripts', [ Integration::class, 'begin_admin_availability_scope' ], 9 );
 		add_action( 'admin_enqueue_scripts', [ Integration::class, 'end_admin_availability_scope' ], 11 );

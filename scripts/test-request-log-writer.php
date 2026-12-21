@@ -328,7 +328,10 @@ $context_calls = 0;
 $codex_filters['wpai_request_log_context'] = static function ( array $context, array $decoded, array $log_data ) use ( &$context_calls, $codex_assert ): array {
 	++$context_calls;
 	$codex_assert( array() === $decoded, 'context: no fabricated raw provider response' );
-	$codex_assert( 'codex' === $log_data['provider'], 'context: receives the complete log entry' );
+	$codex_assert( 'codex' === $log_data['provider'], 'context: receives provider metadata' );
+	$codex_assert( ! isset( $log_data['error_message'] ) && $context === $log_data['context']
+		&& ! array_key_exists( 'input_preview', $context ) && ! array_key_exists( 'output_preview', $context ),
+		'context: previews and raw errors are withheld from both hook arguments' );
 	$context['consumer'] = 'active-request-token';
 	return $context;
 };

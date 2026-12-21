@@ -50,7 +50,8 @@ final class DecisionCodec {
 			'properties'           => array(
 				'name'      => array(
 					'type' => 'string',
-					'enum' => $names,
+					// An empty name is the answer branch accepted by decode().
+					'enum' => array_merge( array( '' ), $names ),
 				),
 				'arguments' => array(
 					'type' => 'string',

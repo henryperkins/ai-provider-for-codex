@@ -146,7 +146,8 @@ $workflow_reset_user = static function ( int $user_id ): void {
 	ConnectionRepository::delete_for_user( $user_id );
 };
 
-$workflow_http_filter = static function ( $preempt, array $args, string $url ) use ( &$workflow_requests, &$workflow_request_totals, &$workflow_http_mode, &$workflow_workspace_mode, &$workflow_workspace_reply, &$workflow_workspace_responses, &$workflow_workspace_on_request, &$workflow_snapshot_payload, &$workflow_snapshot_on_request, &$workflow_login_status, &$workflow_edit_mode, &$workflow_edit_output, $workflow_base, $workflow_png ) {
+$workflow_before_log_id = 0;
+$workflow_http_filter = static function ( $preempt, array $args, string $url ) use ( &$workflow_before_log_id, &$workflow_requests, &$workflow_request_totals, &$workflow_http_mode, &$workflow_workspace_mode, &$workflow_workspace_reply, &$workflow_workspace_responses, &$workflow_workspace_on_request, &$workflow_snapshot_payload, &$workflow_snapshot_on_request, &$workflow_login_status, &$workflow_edit_mode, &$workflow_edit_output, $workflow_base, $workflow_png ) {
 	if ( false !== $preempt ) {
 		return $preempt;
 	}
@@ -238,6 +239,19 @@ $workflow_http_filter = static function ( $preempt, array $args, string $url ) u
 		return new WP_Error( 'http_request_failed', 'cURL error 7: fixture connection refused' );
 	}
 	if ( '/v1/responses/workspace' === $path ) {
+		global $wpdb;
+		$manager = \WordPress\AI\Logging\Logging_Integration::get_log_manager();
+		if ( null !== $manager ) {
+			$workflow_before_log_id = (int) $wpdb->get_var( $wpdb->prepare( 'SELECT MAX(id) FROM %i', $manager->get_schema()->get_table_name() ) );
+		}
+		if ( is_array( $workflow_workspace_mode ) ) {
+			list( $status, $code ) = $workflow_workspace_mode;
+			return array(
+				'headers' => array(), 'cookies' => array(), 'filename' => null,
+				'body' => wp_json_encode( array( 'error' => array( 'code' => $code, 'message' => 'PRIVATE-RUNTIME-MARKER' ) ) ),
+				'response' => array( 'code' => $status, 'message' => 'PRIVATE-STATUS-MARKER' ),
+			);
+		}
 		if ( 'old_sidecar_404' === $workflow_workspace_mode ) {
 			return array(
 				'headers'  => array(),
@@ -343,6 +357,22 @@ $workflow_http_filter = static function ( $preempt, array $args, string $url ) u
 		'cookies'  => array(),
 		'filename' => null,
 	);
+};
+
+// Inspect the persisted row independently of the PHP response and sink.
+$workflow_error_logged = static function ( string $expected ) use ( &$workflow_requests, &$workflow_before_log_id ): bool {
+	global $wpdb;
+	if ( 1 !== count( $workflow_requests ) || '/v1/responses/workspace' !== $workflow_requests[0]['path'] ) {
+		return false;
+	}
+	$request_id = $workflow_requests[0]['body']['requestId'];
+	$table = \WordPress\AI\Logging\Logging_Integration::get_log_manager()->get_schema()->get_table_name();
+	$rows = $wpdb->get_results( $wpdb->prepare( 'SELECT * FROM %i WHERE provider = %s AND id > %d', $table, 'codex', $workflow_before_log_id ), ARRAY_A );
+	$context = json_decode( $rows[0]['context'] ?? '', true );
+	return 1 === count( $rows ) && 'error' === $rows[0]['status']
+		&& $expected === ( $context['error_code'] ?? null ) && $request_id === ( $context['request_id'] ?? null )
+		&& null === $rows[0]['request_preview'] && null === $rows[0]['response_preview']
+		&& false === strpos( (string) wp_json_encode( $rows ), 'PRIVATE-' );
 };
 
 $workflow_saved_options = $workflow_save_options();
@@ -883,6 +913,78 @@ try {
 			&& 'model_default' === ( $dispatch_control_requests[0]['body']['outputPolicy'] ?? null ),
 			'The supported opt-in control reaches the injected Codex model client.'
 		);
+
+		// Both scopes and both ways to address a conversation must contend
+		// for the same lock, including before the first save.
+		global $wpdb;
+		$peer = new wpdb( DB_USER, DB_PASSWORD, DB_NAME, DB_HOST );
+		$dispatch_chat = new Conversation_Store();
+		$busy_id = $dispatch_control_data['conversation_id'];
+		$before_busy = $dispatch_chat->get( $busy_id, $dispatch_user );
+		$workflow_requests = array();
+		foreach ( array( 'conversation_id' => $busy_id, 'new_conversation_id' => wp_generate_uuid4() ) as $param => $id ) {
+			$name = hash( 'sha256', 'codex-workspace:' . $wpdb->prefix . ':' . $id );
+			$workflow_check( '1' === (string) $peer->get_var( $peer->prepare( 'SELECT GET_LOCK(%s, 0)', $name ) ), 'A second connection reserves the conversation.' );
+			try {
+				foreach ( array( 'general', 'site' ) as $scope ) {
+					$busy = $dispatch_call( array( 'scope' => $scope, 'message' => 'Concurrent turn', $param => $id ) );
+					$workflow_check(
+						409 === $busy->get_status() && 'workspace_conversation_busy' === ( $busy->get_data()['code'] ?? null )
+						&& array() === $dispatch_any_generation()
+						&& ( 'conversation_id' === $param ? $before_busy : null ) === $dispatch_chat->get( $id, $dispatch_user ),
+						"A concurrent $scope request cannot read or change a reserved $param."
+					);
+				}
+			} finally {
+				$peer->get_var( $peer->prepare( 'SELECT RELEASE_LOCK(%s)', $name ) );
+			}
+		}
+		$name = hash( 'sha256', 'codex-workspace:' . $wpdb->prefix . ':' . $busy_id );
+		$held_during_call = $held_during_save = false;
+		$workflow_workspace_on_request = static function () use ( $peer, $name, &$held_during_call ): void {
+			$held_during_call = '0' === (string) $peer->get_var( $peer->prepare( 'SELECT IS_FREE_LOCK(%s)', $name ) );
+		};
+		$during_save = static function ( $id, $post_id, $key ) use ( $peer, $name, &$held_during_save ): void {
+			if ( false !== strpos( $key, 'messages' ) ) {
+				$held_during_save = '0' === (string) $peer->get_var( $peer->prepare( 'SELECT IS_FREE_LOCK(%s)', $name ) );
+			}
+		};
+		add_action( 'updated_post_meta', $during_save, 10, 3 );
+		try {
+			foreach ( array( 'echo', 'error' ) as $workflow_workspace_mode ) {
+				$held_during_call = $held_during_save = false;
+				$resumed = $dispatch_call( array( 'scope' => 'general', 'message' => 'Serialized turn', 'conversation_id' => $busy_id ) );
+				$workflow_check(
+					( 'echo' === $workflow_workspace_mode ) === ( 200 === $resumed->get_status() )
+					&& $held_during_call && $held_during_save
+					&& '1' === (string) $peer->get_var( $peer->prepare( 'SELECT IS_FREE_LOCK(%s)', $name ) ),
+					"Conversation reserved through generation and storage, then released on $workflow_workspace_mode."
+				);
+			}
+		} finally {
+			remove_action( 'updated_post_meta', $during_save );
+			$workflow_workspace_on_request = null;
+			$workflow_workspace_mode = 'echo';
+		}
+
+		// Emulate another provider taking over after the Codex filter.
+		$fallback_locked = false;
+		$fallback = static function ( $prior ) use ( $peer, $name, &$fallback_locked ) {
+			$fallback_locked = null === $prior && '0' === (string) $peer->get_var( $peer->prepare( 'SELECT IS_FREE_LOCK(%s)', $name ) );
+			return new WP_REST_Response( array( 'delegated' => true ) );
+		};
+		update_option( 'wpai_feature_ai-workspace_field_developer', array( 'provider' => 'other', 'model' => 'fixture-direct' ) );
+		add_filter( 'rest_dispatch_request', $fallback, PHP_INT_MAX );
+		try {
+			$dispatched = $dispatch_call( array( 'scope' => 'general', 'message' => 'Delegated turn', 'conversation_id' => $busy_id ) );
+			$workflow_check( $fallback_locked && ! empty( $dispatched->get_data()['delegated'] )
+				&& '1' === (string) $peer->get_var( $peer->prepare( 'SELECT IS_FREE_LOCK(%s)', $name ) ),
+				'Provider fallback retains the lock through the callback and releases it afterward.' );
+		} finally {
+			remove_filter( 'rest_dispatch_request', $fallback, PHP_INT_MAX );
+			delete_option( 'wpai_feature_ai-workspace_field_developer' );
+			$peer->close();
+		}
 
 		// Disabled Workspace refuses with an actionable reason.
 		update_option( Settings::OPTION_WORKSPACE_ENABLED, '0' );
@@ -1960,8 +2062,32 @@ try {
 		$workflow_check(
 			413 === $general_oversize_input->get_status()
 			&& 'workspace_input_too_large' === ( $general_oversize_input->get_data()['code'] ?? null )
+			&& null === $general_store->get( $general_oversize_input_id, $general_user )
 			&& array() === $general_workspace_requests(),
-			'Oversize General input is rejected as a byte limit before generation.'
+			'Oversize input never creates a conversation or reaches the runtime.'
+		);
+		$retry = $general_call( array(
+			'scope' => 'general', 'new_conversation_id' => $general_oversize_input_id, 'message' => 'Retry',
+		) );
+		$workflow_check( 200 === $retry->get_status() && 1 === count( $general_workspace_requests() ), 'An accepted retry can reuse the refused new conversation ID.' );
+		$before_size = $general_store->get( $general_oversize_input_id, $general_user );
+		$workflow_requests = array();
+		foreach ( array( 1048571, 1048560 ) as $size ) {
+			$refused = $general_call( array(
+				'scope' => 'general', 'conversation_id' => $general_oversize_input_id,
+				'message' => str_repeat( 'x', $size ),
+			) );
+			$workflow_check(
+				413 === $refused->get_status() && 'workspace_input_too_large' === ( $refused->get_data()['code'] ?? null )
+				&& $before_size === $general_store->get( $general_oversize_input_id, $general_user )
+				&& array() === $general_workspace_requests(),
+				"Rejected $size byte continuation leaves the entire saved conversation unchanged."
+			);
+		}
+		$exact = $general_call( array( 'scope' => 'general', 'message' => str_repeat( 'x', 1048570 ) ) );
+		$workflow_check(
+			200 === $exact->get_status() && 1048576 === strlen( $general_input( $general_workspace_requests() ) ),
+			'An exact 1 MiB flattened message reaches the runtime.'
 		);
 		$general_oversize_output_id = wp_generate_uuid4();
 		$workflow_conversation_ids[] = $general_oversize_output_id;
@@ -1982,6 +2108,48 @@ try {
 			&& false === strpos( (string) wp_json_encode( $general_store->get( $general_oversize_output_id, $general_user )['messages'] ), str_repeat( 'y', 64 ) ),
 			'Oversize General output is rejected during collection as a byte limit.'
 		);
+
+		$workflow_check( $workflow_error_logged( 'workspace_output_too_large' ), 'The oversized output has one correlated size error.' );
+		foreach ( array(
+			array( 401, 'unauthorized', 502, 'unauthorized' ),
+			array( 403, 'forbidden', 502, 'forbidden' ),
+			array( 413, 'request_too_large', 413, 'workspace_input_too_large' ),
+			array( 502, 'request_too_large', 502, 'workspace_output_too_large' ),
+			array( 502, 'response_too_large', 502, 'response_too_large' ),
+			array( 502, 'invalid_json_output', 502, 'invalid_json_output' ),
+			array( 502, 'runtime_policy_rejected', 502, 'runtime_policy_rejected' ),
+			array( 502, 'PRIVATE-UNKNOWN-CODE', 502, 'workspace_generation_failed' ),
+		) as list( $status, $code, $expected_status, $expected ) ) {
+			$workflow_requests = array();
+			$workflow_workspace_mode = array( $status, $code );
+			$error_id = wp_generate_uuid4();
+			$workflow_conversation_ids[] = $error_id;
+			$error_response = $general_call( array( 'scope' => 'general', 'message' => 'PRIVATE-QUESTION', 'new_conversation_id' => $error_id ) );
+			$workflow_check(
+				$expected_status === $error_response->get_status() && $expected === ( $error_response->get_data()['code'] ?? null )
+				&& $workflow_error_logged( $expected ) && null !== ConnectionRepository::get_for_user( $general_user )
+				&& false === strpos( (string) wp_json_encode( array( $error_response->get_data(), HealthMonitor::get_status() ) ), 'PRIVATE-' )
+				&& ( 413 !== $expected_status || null === $general_store->get( $error_id, $general_user ) ),
+				"Workspace maps HTTP $status / $code to a safe $expected response and exactly one matching failure row."
+			);
+			HealthMonitor::record_success();
+		}
+		$workflow_workspace_mode = 'echo';
+		foreach ( array( 'wp_ai_client_after_generate_result', 'wpai_request_log_context' ) as $late_hook ) {
+			$late_revocation = static function ( $value ) {
+				update_option( Settings::OPTION_WORKSPACE_ENABLED, '0' );
+				return $value;
+			};
+			$workflow_requests = array();
+			add_filter( $late_hook, $late_revocation );
+			try {
+				$late = $general_call( array( 'scope' => 'general', 'message' => 'Disable after SDK mapping', 'conversation_id' => $general_new_id ) );
+				$workflow_check( 409 === $late->get_status() && $workflow_error_logged( 'workspace_unavailable' ), "Authorization change during $late_hook records only a refusal." );
+			} finally {
+				remove_filter( $late_hook, $late_revocation );
+				update_option( Settings::OPTION_WORKSPACE_ENABLED, '1' );
+			}
+		}
 
 		$stale_reply_marker = 'INVENTED-STALE-GENERAL-REPLY';
 		$general_authorization_drifts = array(
@@ -2189,6 +2357,27 @@ try {
 			'Site conversation state and tool outcomes are persisted.'
 		);
 
+		// Turn 2 replays the complete results. On turn 3 AI 1.6 compacts
+		// the earlier search/read pair before appending the new question.
+		foreach ( array( 2, 3 ) as $turn ) {
+			$workflow_workspace_responses = array( $site_decision( '', array(), "Answer $turn" ) );
+			$workflow_requests = array();
+			$continued = $site_call( array(
+				'scope' => 'site', 'conversation_id' => $site_search_read_data['conversation_id'],
+				'message' => "Follow-up $turn",
+			) );
+			$history_input = (string) ( $site_workspace_requests()[0]['body']['input'] ?? '' );
+			$workflow_check(
+				200 === $continued->get_status() && "Answer $turn" === ( $continued->get_data()['text'] ?? '' )
+				&& 1 === count( $site_workspace_requests() )
+				&& 2 === substr_count( $history_input, 'TOOL_RESULT id=' )
+				&& ( 2 === $turn ? 0 : 2 ) === substr_count( $history_input, '"retrieval":' )
+				&& ( 2 === $turn || ( false !== strpos( $history_input, '"kind":"search"' )
+					&& false !== strpos( $history_input, '"kind":"read"' ) ) ),
+				"Site turn $turn replays the WordPress search and read history in its native form."
+			);
+		}
+
 		// One read takes two rounds.
 		$site_read_id = $site_make_post( 'Lake Read', 'Read-only body marker.', 'publish' );
 		$site_created_posts[] = $site_read_id;
@@ -2284,6 +2473,22 @@ try {
 			&& false === strpos( (string) wp_json_encode( $site_drift->get_data() ), 'tool_calls' ),
 			'An owner exclusion added before the reply stops the stale Site call.'
 		);
+		$workflow_check( $workflow_error_logged( 'workspace_tool_drift' ), 'Tool drift records a single failure instead of success.' );
+		foreach ( array(
+			$site_decision( 'wpab__ai__search-content', array( 'search' => 'lake' ), 'PRIVATE-ANSWER' ),
+			'{"name":"","arguments":"{}","text":42}',
+		) as $invalid_decision ) {
+			$invalid_id = wp_generate_uuid4();
+			$workflow_conversation_ids[] = $invalid_id;
+			$workflow_requests = array();
+			$workflow_workspace_responses = array( $invalid_decision );
+			$invalid = $site_call( array( 'scope' => 'site', 'message' => 'PRIVATE-QUESTION', 'new_conversation_id' => $invalid_id ) );
+			$workflow_check(
+				502 === $invalid->get_status() && 'workspace_invalid_decision' === ( $invalid->get_data()['code'] ?? null )
+				&& $workflow_error_logged( 'workspace_invalid_decision' ),
+				'An invalid Site decision logs one private failure with its original request ID.'
+			);
+		}
 
 		// Inaccessible content is filtered by the real ability permission checks.
 		$site_private_id = $site_make_post( 'Private Admin Post', 'PRIVATE-ADMIN-BODY-MARKER', 'private', $site_user );
@@ -2601,6 +2806,20 @@ try {
 			&& 1 === ( $prop_updated_counts[ $prop_post_id ] ?? 0 ),
 			'Replaying an approval returns the recorded result without another write.'
 		);
+
+		// A size refusal in the first round must leave the approval follow-up
+		// available for a successful retry, without another proposal execution.
+		$prior = $prop_store->get( $prop_data['conversation_id'], $prop_user );
+		$workflow_workspace_mode = array( 413, 'request_too_large' );
+		$workflow_requests = array();
+		$refused_follow = $prop_call( array(
+			'conversation_id' => $prop_data['conversation_id'], 'scope' => 'site', 'follow_up' => true, 'message' => '',
+		) );
+		$workflow_workspace_mode = 'echo';
+		$after = $prop_store->get( $prop_data['conversation_id'], $prop_user );
+		$workflow_check( 413 === $refused_follow->get_status() && ! empty( $after['follow_up_owed'] )
+			&& $prior['messages'] === $after['messages'] && $prior['entries'] === $after['entries']
+			&& $workflow_error_logged( 'workspace_input_too_large' ), 'Rejected proposal follow-up preserves history and the pending follow-up.' );
 
 		// 6. Follow-up reuses the outcome, omits proposal tools, and is owed only once.
 		$workflow_requests = array();
@@ -4473,10 +4692,62 @@ try {
 				// Confirm that content policy still works for ordinary provider calls
 				// after the private requests and their failures.
 				$normal = wp_ai_client_prompt( 'LEGACY-PREVIEW-MARKER' )->using_model( AiClient::defaultRegistry()->getProviderModel( 'codex', $privacy_model ) )->generate_text_result();
+				$normal_hook = end( $privacy_hook_entries );
+				$workflow_check( 'codex:responses/text' === $normal_hook['entry']['operation']
+					&& false === strpos( (string) wp_json_encode( $normal_hook ), 'LEGACY-PREVIEW-MARKER' )
+					&& false === strpos( (string) wp_json_encode( $normal_hook ), 'Workflow fixture response.' ),
+					"Ordinary context callbacks receive metadata without previews with {$label}." );
 				$normal_rows = $privacy_rows();
 				$normal_row = end( $normal_rows );
 				$workflow_check( ! is_wp_error( $normal ) && 'codex:responses/text' === $normal_row['operation'] && ( $privacy_content ? false !== strpos( (string) $normal_row['request_preview'], 'LEGACY-PREVIEW-MARKER' ) : null === $normal_row['request_preview'] ) && ( $privacy_content ? 'Workflow fixture response.' === $normal_row['response_preview'] : null === $normal_row['response_preview'] ), "Ordinary generation still follows the original request-log preview policy with {$label}." );
 			}
+			// The AI 1.6 generation listener must respect an explicitly disabled
+			// provider sink, without losing unrelated providers' fallback rows.
+			$before = count( $privacy_rows() );
+			add_filter( 'codex_provider_request_log_sink', '__return_null', PHP_INT_MAX );
+			try {
+				$unlogged = wp_ai_client_prompt( 'No logging' )->using_model( AiClient::defaultRegistry()->getProviderModel( 'codex', $privacy_model ) )->generate_text_result();
+				$workflow_check( ! is_wp_error( $unlogged ) && $before === count( $privacy_rows() ), 'Disabling the provider sink leaves no fallback success row.' );
+			} finally {
+				remove_filter( 'codex_provider_request_log_sink', '__return_null', PHP_INT_MAX );
+			}
+
+			$model = AiClient::defaultRegistry()->getProviderModel( 'codex', $privacy_model );
+			$provider = new \WordPress\AiClient\Providers\DTO\ProviderMetadata( 'unrelated', 'Unrelated', $model->providerMetadata()->getType() );
+			$unrelated = new class( $model->metadata(), $provider ) extends \WordPress\AiClient\Providers\ApiBasedImplementation\AbstractApiBasedModel {};
+			$capability = \WordPress\AiClient\Providers\Models\Enums\CapabilityEnum::textGeneration();
+			do_action( 'wp_ai_client_before_generate_result', new \WordPress\AiClient\Events\BeforeGenerateResultEvent( array(), $unrelated, $capability ) );
+			do_action( 'wp_ai_client_after_generate_result', new \WordPress\AiClient\Events\AfterGenerateResultEvent( array(), $unrelated, $capability, $normal ) );
+			$rows = $privacy_rows();
+			$workflow_check( $before + 1 === count( $rows ) && 'unrelated' === end( $rows )['provider'], 'Other providers retain the WordPress AI fallback logger.' );
+
+			// Provider preflight refusals are observable without a prompt,
+			// account, model name, or a fabricated generation row.
+			$ordinary_text = AiClient::defaultRegistry()->getProviderModel( 'codex', $privacy_model );
+			$ordinary_image = AiClient::defaultRegistry()->getProviderModel( 'codex', 'codex-image' );
+			$prompt = array( new \WordPress\AiClient\Messages\DTO\UserMessage( array( new \WordPress\AiClient\Messages\DTO\MessagePart( 'PRIVATE-PREFLIGHT-MARKER' ) ) ) );
+			$audit = $workflow_requests = array();
+			$observe = static function ( ...$args ) use ( &$audit ): void { $audit[] = $args; };
+			$before = count( $privacy_rows() );
+			$other_user = $workflow_create_user();
+			$workflow_seed_user( $other_user, array( array( 'id' => 'fixture-other', 'label' => 'Other fixture' ) ), array( 'imageGeneration' => false ) );
+			add_action( 'codex_provider_preflight_rejected', $observe, 10, 10 );
+			try {
+				foreach ( array( 0, $other_user ) as $actor ) {
+					wp_set_current_user( $actor );
+					try { $ordinary_text->generateTextResult( $prompt ); } catch ( RuntimeException $expected ) {}
+					try { $ordinary_image->generateImageResult( $prompt ); } catch ( RuntimeException $expected ) {}
+				}
+			} finally {
+				remove_action( 'codex_provider_preflight_rejected', $observe );
+				wp_set_current_user( $privacy_user );
+			}
+			$workflow_check( array(
+				array( 'text', 'authentication_required' ), array( 'image', 'authentication_required' ),
+				array( 'text', 'model_unavailable' ), array( 'image', 'model_unavailable' ),
+			) === $audit && array() === $workflow_requests && $before === count( $privacy_rows() ),
+				'Auth and capability preflight events contain only kind and reason, with zero requests or generation rows.' );
+
 			// With the log manager absent (as on a request booted with logging
 			// disabled), the private model entry points still work and write no row.
 			$slot = new ReflectionProperty( \WordPress\AI\Logging\Logging_Integration::class, 'log_manager' );

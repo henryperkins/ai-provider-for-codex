@@ -12,6 +12,7 @@
 use AIProviderForCodex\Auth\ConnectionRepository;
 use AIProviderForCodex\Auth\ConnectionSnapshotRepository;
 use AIProviderForCodex\Runtime\Settings;
+use AIProviderForCodex\Workspace\Policy;
 
 if ( ! defined( 'CODEX_DISPOSABLE_SITE' ) || ! CODEX_DISPOSABLE_SITE || ! defined( 'WP_CLI' ) || ! WP_CLI
 	|| 'reviewer' !== wp_get_current_user()->user_login || ! defined( 'WP_HTTP_BLOCK_EXTERNAL' ) || ! WP_HTTP_BLOCK_EXTERNAL ) {
@@ -31,7 +32,8 @@ if ( null === $snapshot || array( 'codex-consumer-fixture' ) !== array_column( $
 $capabilities              = $snapshot['capabilities'];
 $capabilities['workflows'] = array(
 	'version'         => 2,
-	'runtime'         => 'browser-fixture',
+	// The capability contract names the runtime. browser.js labels the evidence as simulated.
+	'runtime'         => 'codex',
 	'sessionRevision' => 'sr_browser_fixture',
 	'validForSeconds' => 7200,
 	'cli'             => '0.179.0',
@@ -46,6 +48,13 @@ ConnectionSnapshotRepository::upsert( (string) $connection['connection_id'], arr
 // Stock runtimes cannot enforce the output maximum, so Workspace needs the explicit opt-in.
 update_option( Settings::OPTION_WORKSPACE_ENABLED, '1' );
 update_option( Settings::OPTION_WORKSPACE_OUTPUT_POLICY, Settings::WORKSPACE_OUTPUT_POLICY_MODEL_DEFAULT );
+
+foreach ( array( 'general', 'site' ) as $scope ) {
+	$round = Policy::resolve( $actor, $scope );
+	if ( is_wp_error( $round ) || 'codex-consumer-fixture' !== $round->model_id() || 'model_default' !== $round->output_policy() ) {
+		throw new RuntimeException( "Invalid browser Workspace fixture for $scope." );
+	}
+}
 
 // Drafts to apply a proposal to, discard a proposal for and change before approval.
 foreach ( array( 'Original title', 'Kept title', 'Stale title' ) as $title ) {

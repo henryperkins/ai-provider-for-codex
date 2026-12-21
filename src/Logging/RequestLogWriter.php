@@ -10,6 +10,11 @@ declare( strict_types=1 );
 
 namespace AIProviderForCodex\Logging;
 
+use AIProviderForCodex\Models\CodexImageGenerationModel;
+use AIProviderForCodex\Models\CodexTextGenerationModel;
+use WordPress\AI\Logging\Logging_Event_Listener;
+use WordPress\AiClient\Events\BeforeGenerateResultEvent;
+
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
 }
@@ -234,6 +239,36 @@ final class RequestLogWriter {
 	}
 
 	/**
+	 * AI 1.6 starts tracking each generation at priority 10. Mark only our own
+	 * frame as provider-managed, using its registered listener's public method.
+	 * Otherwise its after-event inserts a fallback success before Workspace
+	 * validation or even when the provider's sink was deliberately disabled.
+	 * Never emit a fictitious wpai_request_logged event to other observers.
+	 *
+	 * @param mixed $event WordPress AI Client generation event.
+	 */
+	public static function claim_generation( $event ): void {
+		global $wp_filter;
+		if ( ! $event instanceof BeforeGenerateResultEvent ) {
+			return;
+		}
+		$model = $event->getModel();
+		if ( ! $model instanceof CodexTextGenerationModel && ! $model instanceof CodexImageGenerationModel ) {
+			return;
+		}
+
+		foreach ( $wp_filter['wpai_request_logged']->callbacks ?? array() as $callbacks ) {
+			foreach ( $callbacks as $callback ) {
+				$handler = $callback['function'] ?? null;
+				if ( is_array( $handler ) && 'handle_request_logged' === ( $handler[1] ?? null )
+					&& $handler[0] instanceof Logging_Event_Listener ) {
+					$handler[0]->handle_request_logged( '', array( 'provider' => self::PROVIDER ) );
+				}
+			}
+		}
+	}
+
+	/**
 	 * Records a log entry on a best-effort basis.
 	 *
 	 * Never throws and never disturbs generation: any failure to write is
@@ -241,10 +276,11 @@ final class RequestLogWriter {
 	 * existing void sinks remain supported.
 	 *
 	 * @param array<string,mixed> $entry Payload from build_entry().
-	 * @param callable|null       $sink  Optional writer; resolved when null.
+	 * @param callable|null       $sink  Optional writer, resolved when null.
+	 * @param callable|null       $private_check Final private authorization check returning a safe error code or null.
 	 * @return bool True when the sink accepts the entry, false when skipped or failed.
 	 */
-	public static function record( array $entry, ?callable $sink = null ): bool {
+	public static function record( array $entry, ?callable $sink = null, ?callable $private_check = null ): bool {
 		try {
 			if ( null === $sink ) {
 				$sink = self::resolve_sink();
@@ -256,11 +292,26 @@ final class RequestLogWriter {
 
 			// Explicit log writes bypass the AI plugin's HTTP response extractor.
 			// Honor its context hook so consumers can correlate the persisted row.
-			// There is no raw provider response here; pass only the safe log data.
+			// The manager applies content preferences only at storage time.
+			// Keep previews and upstream errors out of both hook arguments.
+			$metadata = $entry;
+			unset( $metadata['context']['input_preview'], $metadata['context']['output_preview'], $metadata['error_message'] );
 			// phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.NonPrefixedHooknameFound -- Consumes WordPress AI's public request-log context hook.
-			$context = apply_filters( 'wpai_request_log_context', $entry['context'] ?? array(), array(), $entry );
+			$context = apply_filters( 'wpai_request_log_context', $metadata['context'] ?? array(), array(), $metadata );
 			if ( is_array( $context ) && ( array() !== $context || isset( $entry['context'] ) ) ) {
-				$entry['context'] = $context;
+				unset( $context['input_preview'], $context['output_preview'] );
+				$entry['context'] = ( $entry['context'] ?? array() ) + $context;
+			}
+
+			// A context or sink filter may have revoked permission. Check as
+			// close as possible to persistence, before sending any success.
+			if ( null !== $private_check && 'success' === $entry['status'] ) {
+				$code = $private_check();
+				if ( null !== $code ) {
+					$entry['status']                = 'error';
+					$entry['context']['error_code'] = self::safe_error_code( $code );
+					$entry['error_message']         = self::safe_error_message( $entry['context']['error_code'] );
+				}
 			}
 
 			return false !== $sink( $entry );
@@ -366,6 +417,22 @@ final class RequestLogWriter {
 				return 'The Codex image edit request failed.';
 			case 'workspace_generation_failed':
 				return 'The Codex Workspace request failed.';
+			case 'workspace_invalid_decision':
+				return 'The Codex Workspace decision was invalid.';
+			case 'workspace_tool_drift':
+				return 'The available Site tools changed.';
+			case 'workspace_input_too_large':
+				return 'The Codex Workspace input exceeded the allowed size.';
+			case 'workspace_output_too_large':
+				return 'The Codex Workspace reply exceeded the allowed size.';
+			case 'unauthorized':
+				return 'The sidecar rejected its shared bearer token.';
+			case 'forbidden':
+				return 'The sidecar refused local access.';
+			case 'invalid_json_output':
+				return 'The Codex Workspace response was not valid JSON.';
+			case 'runtime_policy_rejected':
+				return 'Codex did not confirm the required runtime policy.';
 			case 'invalid_reference':
 				return 'The Codex image reference was rejected.';
 			case 'request_too_large':
@@ -394,6 +461,14 @@ final class RequestLogWriter {
 			'workspace_unavailable',
 			'image_edit_failed',
 			'workspace_generation_failed',
+			'workspace_invalid_decision',
+			'workspace_tool_drift',
+			'workspace_input_too_large',
+			'workspace_output_too_large',
+			'unauthorized',
+			'forbidden',
+			'invalid_json_output',
+			'runtime_policy_rejected',
 			'connector_not_approved',
 			'runtime_unavailable',
 			'invalid_reference',

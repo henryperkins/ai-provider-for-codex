@@ -38,6 +38,9 @@ final class ModelClient implements \WordPress\AI\Experiments\AI_Workspace\Model_
 	 */
 	private $round;
 
+	/** @var bool No tool or model result has been produced yet. */
+	private $first_round = true;
+
 	/**
 	 * Constructor.
 	 *
@@ -96,6 +99,23 @@ final class ModelClient implements \WordPress\AI\Experiments\AI_Workspace\Model_
 	 * @return Message|WP_Error
 	 */
 	public function generate( array $messages, array $ability_names, string $system_instruction, ?callable $on_text = null ) {
+		$result = $this->generate_reply( $messages, $ability_names, $system_instruction );
+		// Returning WP_Error here would make Turn_Runner persist the oversized
+		// question and reserve the caller's new ID. Later rounds may already
+		// have executed tools, whose outcomes the runner must keep.
+		if ( $this->first_round && is_wp_error( $result ) && 'workspace_input_too_large' === $result->get_error_code() ) {
+			throw new InputTooLarge();
+		}
+		$this->first_round = false;
+		return $result;
+	}
+
+	/**
+	 * @param list<Message> $messages Conversation history.
+	 * @param list<string> $ability_names Declared tools.
+	 * @return Message|WP_Error
+	 */
+	private function generate_reply( array $messages, array $ability_names, string $system_instruction ) {
 		if ( ! $this->is_eligible() ) {
 			return new WP_Error(
 				'workspace_generation_failed',
@@ -219,34 +239,44 @@ final class ModelClient implements \WordPress\AI\Experiments\AI_Workspace\Model_
 			);
 		}
 
+		$attempt = new RequestAttempt();
 		$builder = $builder
-			->using_model( $model->for_workspace( $round ) )
+			->using_model( $model->for_workspace( $round, $attempt ) )
 			->using_system_instruction( $effective_system );
 
 		if ( null !== $decision_schema ) {
 			$builder = $builder->as_json_response( $decision_schema );
 		}
 
-		$result = $builder->generate_text_result();
-
-		if ( is_wp_error( $result ) ) {
-			if ( false !== strpos( (string) $result->get_error_message(), '256 KiB byte limit' ) ) {
-				return new WP_Error(
-					'workspace_output_too_large',
-					__( 'The Codex Workspace reply exceeded the 256 KiB byte limit.', 'scriptorium-ai-provider-for-codex' ),
-					array( 'status' => 502 )
-				);
+		try {
+			$result = $builder->generate_text_result();
+			$reply  = $attempt->error() ?? $this->validate_reply( $result, $declarations, null !== $decision_schema );
+			if ( ! is_wp_error( $reply ) && ! $this->is_eligible() ) {
+				$reply = RequestAttempt::authorization_error();
 			}
+		} finally {
+			$attempt->finish( $round, $reply ?? null );
+		}
 
+		// A custom sink can itself change the current user or connection.
+		if ( ! is_wp_error( $reply ) && ( null !== $attempt->error() || ! $this->is_eligible() ) ) {
+			return RequestAttempt::authorization_error();
+		}
+		return $reply;
+	}
+
+	/**
+	 * @param mixed $result SDK result or WordPress error.
+	 * @param array<string,array<string,mixed>> $declarations Tools available at dispatch.
+	 * @return Message|WP_Error
+	 */
+	private function validate_reply( $result, array $declarations, bool $decision ) {
+		if ( is_wp_error( $result ) ) {
 			return $result;
 		}
 
 		if ( ! $this->is_eligible() ) {
-			return new WP_Error(
-				'workspace_generation_failed',
-				__( 'The Codex Workspace turn is no longer authorized. Start a new turn.', 'scriptorium-ai-provider-for-codex' ),
-				array( 'status' => 409 )
-			);
+			return RequestAttempt::authorization_error();
 		}
 
 		if ( ! is_object( $result ) || ! is_callable( array( $result, 'toText' ) ) ) {
@@ -275,7 +305,7 @@ final class ModelClient implements \WordPress\AI\Experiments\AI_Workspace\Model_
 			);
 		}
 
-		if ( null !== $decision_schema ) {
+		if ( $decision ) {
 			$decoded = DecisionCodec::decode( $text, $declarations );
 
 			if ( is_wp_error( $decoded ) ) {

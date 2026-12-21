@@ -104,6 +104,8 @@ namespace WordPress\AI\Experiments\AI_Workspace {
 			 * @return array<string,mixed>|null Null when missing or owned by someone else.
 			 */
 			public function get( string $conversation_id, int $user_id ): ?array {}
+
+			public function save( array $conversation ): bool {}
 		}
 	}
 }
@@ -149,6 +151,12 @@ namespace WordPress\AI\Experiments\AI_Workspace\REST {
 }
 
 namespace WordPress\AI\Logging {
+	if ( ! class_exists( 'WordPress\\AI\\Logging\\Logging_Event_Listener' ) ) {
+		class Logging_Event_Listener {
+			public function handle_request_logged( string $log_id, array $data ): void {}
+		}
+	}
+
 	if ( ! class_exists( 'WordPress\\AI\\Logging\\Logging_Integration' ) ) {
 		/**
 		 * Active shared logging manager exposed by AI plugin 1.3+.

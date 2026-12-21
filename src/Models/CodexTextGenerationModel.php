@@ -16,8 +16,11 @@ use AIProviderForCodex\Provider\ModelCatalogState;
 use AIProviderForCodex\Runtime\Client;
 use AIProviderForCodex\Runtime\ResponseMapper;
 use AIProviderForCodex\Runtime\RuntimeRequestException;
+use AIProviderForCodex\Workspace\History;
 use AIProviderForCodex\Workspace\Policy;
+use AIProviderForCodex\Workspace\RequestAttempt;
 use AIProviderForCodex\Workspace\Round;
+use WP_Error;
 use WordPress\AiClient\Messages\DTO\Message;
 use WordPress\AiClient\Providers\ApiBasedImplementation\AbstractApiBasedModel;
 use WordPress\AiClient\Providers\Http\DTO\RequestOptions;
@@ -44,6 +47,9 @@ final class CodexTextGenerationModel extends AbstractApiBasedModel implements Te
 	 */
 	private $workspace_round = null;
 
+	/** @var RequestAttempt|null Deferred only for the Workspace model client. */
+	private $workspace_attempt;
+
 	/**
 	 * Whether this per-call clone uses the private Workspace contract.
 	 *
@@ -54,13 +60,15 @@ final class CodexTextGenerationModel extends AbstractApiBasedModel implements Te
 	/**
 	 * Returns a per-call clone bound to one authorized Workspace round.
 	 *
-	 * @param Round $round Authorized Workspace round.
+	 * @param Round               $round Authorized Workspace round.
+	 * @param RequestAttempt|null $attempt Finalized by the calling model client.
 	 * @return self
 	 */
-	public function for_workspace( Round $round ): self {
-		$clone                  = clone $this;
-		$clone->workspace_round = $round;
-		$clone->private_logging = true;
+	public function for_workspace( Round $round, ?RequestAttempt $attempt = null ): self {
+		$clone                    = clone $this;
+		$clone->workspace_round   = $round;
+		$clone->workspace_attempt = $attempt;
+		$clone->private_logging   = true;
 
 		return $clone;
 	}
@@ -84,12 +92,14 @@ final class CodexTextGenerationModel extends AbstractApiBasedModel implements Te
 		$wp_user_id = get_current_user_id();
 
 		if ( $wp_user_id <= 0 ) {
+			self::notify_preflight_rejection( 'text', 'authentication_required' );
 			throw self::runtime_exception( esc_html__( 'Codex generation requires a logged-in WordPress user.', 'scriptorium-ai-provider-for-codex' ) );
 		}
 
 		$connection = ConnectionRepository::get_for_user( $wp_user_id );
 
 		if ( ! $connection ) {
+			self::notify_preflight_rejection( 'text', 'authentication_required' );
 			throw self::runtime_exception( esc_html__( 'Connect a Codex account before requesting text generation.', 'scriptorium-ai-provider-for-codex' ) );
 		}
 
@@ -103,6 +113,7 @@ final class CodexTextGenerationModel extends AbstractApiBasedModel implements Te
 		$catalog = ModelCatalogState::get_effective_catalog( $wp_user_id );
 
 		if ( [] !== $catalog['text_model_ids'] && ! in_array( $model_id, $catalog['text_model_ids'], true ) ) {
+			self::notify_preflight_rejection( 'text', 'model_unavailable' );
 			throw self::runtime_exception(
 				sprintf(
 					/* translators: 1: requested model ID, 2: comma-separated available models */
@@ -118,7 +129,7 @@ final class CodexTextGenerationModel extends AbstractApiBasedModel implements Te
 
 		$client     = new Client();
 
-		$input_text = $this->flatten_prompt( $prompt );
+		$input_text = History::flatten( $prompt );
 		$input_images = $this->extract_image_inputs( $prompt );
 		$started_at = hrtime( true );
 
@@ -248,12 +259,12 @@ final class CodexTextGenerationModel extends AbstractApiBasedModel implements Te
 
 		$client     = new Client();
 		$request_id = wp_generate_uuid4();
-		$started_at = hrtime( true );
+		$attempt    = $this->workspace_attempt ?? new RequestAttempt();
 		$body       = array_filter(
 			[
 				'wpUserId'          => $wp_user_id,
 				'requestId'         => $request_id,
-				'input'             => $this->flatten_prompt( $prompt ),
+				'input'             => History::flatten( $prompt ),
 				'inputImages'       => $this->extract_image_inputs( $prompt ),
 				'systemInstruction' => $config->getSystemInstruction(),
 				'model'             => $model_id,
@@ -290,99 +301,71 @@ final class CodexTextGenerationModel extends AbstractApiBasedModel implements Te
 			throw self::runtime_exception( esc_html__( 'The Codex Workspace turn is no longer authorized. Start a new turn.', 'scriptorium-ai-provider-for-codex' ) );
 		}
 
+		// SDK listeners can change projected messages. Check the final wire
+		// value too, before counting or sending any request.
+		if ( strlen( $body['input'] ?? '' ) > History::MAX_INPUT_BYTES ) {
+			$attempt->reject( History::input_error() );
+		}
+
+		$attempt->start( $request_id );
 		try {
-			$response = $client->post(
-				'/v1/responses/workspace',
-				$body,
-				$this->workspace_request_options( $round )
-			);
-		} catch ( RuntimeRequestException $exception ) {
-			$error_code = self::workspace_error_code( $exception );
-
-			self::record_workspace( $round, $request_id, $started_at, $error_code );
-
-			if ( $exception->is_auth_required() ) {
-				ConnectionService::invalidate_local_connection( $wp_user_id, array( $round, 'binding_is_current' ) );
+			try {
+				$response = $client->post( '/v1/responses/workspace', $body, $this->workspace_request_options( $round ) );
+			} catch ( RuntimeRequestException $exception ) {
+				if ( $exception->is_auth_required() ) {
+					ConnectionService::invalidate_local_connection( $wp_user_id, array( $round, 'binding_is_current' ) );
+				}
+				$attempt->reject( self::workspace_error( $exception ) );
 			}
 
-			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Fixed safe messages are escaped at the render boundary.
-			throw self::runtime_exception( self::workspace_error_message( $error_code ) );
+			self::assert_workspace_result_current( $round, $attempt );
+			if ( isset( $response['outputText'] ) && is_string( $response['outputText'] ) && strlen( $response['outputText'] ) > 262144 ) {
+				$attempt->reject( self::output_size_error() );
+			}
+
+			try {
+				self::validate_workspace_response( $response, $request_id, $model_id, $round );
+				$result = ResponseMapper::to_generative_ai_result(
+					$response,
+					$this->providerMetadata(),
+					$this->metadata(),
+					'application/json' === $config->getOutputMimeType()
+				);
+			} catch ( \Throwable $exception ) {
+				$attempt->reject( new WP_Error(
+					'workspace_generation_failed',
+					__( 'The Codex Workspace response could not be read.', 'scriptorium-ai-provider-for-codex' ),
+					array( 'status' => 502 )
+				) );
+			}
+
+			$attempt->usage( is_array( $response['usage'] ?? null ) ? $response['usage'] : array() );
+			self::assert_workspace_result_current( $round, $attempt );
+		} finally {
+			// Direct SDK calls end here. The adapter still has to validate
+			// the final decision and the current tool and authorization state.
+			if ( null === $this->workspace_attempt ) {
+				$attempt->finish( $round, $result ?? null );
+			}
 		}
 
-		self::assert_workspace_result_current( $round, $request_id, $started_at );
-
-		if ( isset( $response['outputText'] ) && is_string( $response['outputText'] ) && strlen( $response['outputText'] ) > 262144 ) {
-			self::record_workspace( $round, $request_id, $started_at, 'workspace_generation_failed' );
-
-			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Fixed safe message is escaped at the render boundary.
-			throw self::runtime_exception( esc_html__( 'The Codex Workspace reply exceeded the 256 KiB byte limit.', 'scriptorium-ai-provider-for-codex' ) );
+		if ( null === $this->workspace_attempt ) {
+			self::assert_workspace_result_current( $round, $attempt );
 		}
-
-		try {
-			self::validate_workspace_response( $response, $request_id, $model_id, $round );
-			$result = ResponseMapper::to_generative_ai_result(
-				$response,
-				$this->providerMetadata(),
-				$this->metadata(),
-				'application/json' === $config->getOutputMimeType()
-			);
-		} catch ( \Throwable $exception ) {
-			self::record_workspace( $round, $request_id, $started_at, 'workspace_generation_failed' );
-
-			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Fixed safe message is escaped at the render boundary.
-			throw self::runtime_exception( esc_html__( 'The Codex Workspace response could not be read.', 'scriptorium-ai-provider-for-codex' ) );
-		}
-
-		self::assert_workspace_result_current( $round, $request_id, $started_at );
-		self::record_workspace( $round, $request_id, $started_at, '', is_array( $response['usage'] ?? null ) ? $response['usage'] : array() );
-		if ( ! $round->is_current() ) {
-			throw self::runtime_exception( esc_html__( 'The Codex Workspace turn is no longer authorized. Start a new turn.', 'scriptorium-ai-provider-for-codex' ) );
-		}
-
 		return $result;
 	}
 
-	/**
-	 * Refuses a stale response before it can become a successful provider result.
-	 *
-	 * @param Round     $round Bound round.
-	 * @param string    $request_id Request UUID.
-	 * @param int|float $started_at Start time from hrtime.
-	 * @return void
-	 */
-	private static function assert_workspace_result_current( Round $round, string $request_id, $started_at ): void {
-		if ( ! $round->is_current() ) {
-			self::record_workspace( $round, $request_id, $started_at, 'workspace_unavailable' );
-			throw self::runtime_exception( esc_html__( 'The Codex Workspace turn is no longer authorized. Start a new turn.', 'scriptorium-ai-provider-for-codex' ) );
+	private static function assert_workspace_result_current( Round $round, RequestAttempt $attempt ): void {
+		if ( null !== $attempt->error() || ! $round->is_current() ) {
+			$attempt->reject( RequestAttempt::authorization_error() );
 		}
 	}
 
-	/**
-	 * Records one content-free result for an attempted Workspace request.
-	 *
-	 * @param Round               $round Bound round.
-	 * @param string              $request_id Request UUID.
-	 * @param int|float           $started_at Start time from hrtime.
-	 * @param string              $error_code Fixed error code, or empty for success.
-	 * @param array<string,mixed> $usage Token usage.
-	 * @return void
-	 */
-	private static function record_workspace( Round $round, string $request_id, $started_at, string $error_code = '', array $usage = array() ): void {
-		RequestLogWriter::record(
-			RequestLogWriter::build_private_entry(
-				[
-					'status'         => '' === $error_code ? 'success' : 'error',
-					'request_kind'   => 'text',
-					'operation'      => 'codex:responses/workspace',
-					'model'          => $round->model_id(),
-					'duration_ms'    => self::elapsed_ms( $started_at ),
-					'tokens_input'   => (int) ( $usage['inputTokens'] ?? 0 ),
-					'tokens_output'  => (int) ( $usage['outputTokens'] ?? 0 ),
-					'user_id'        => $round->user_id(),
-					'request_id'     => $request_id,
-					'error_code'     => $error_code,
-				]
-			)
+	private static function output_size_error(): WP_Error {
+		return new WP_Error(
+			'workspace_output_too_large',
+			__( 'The Codex Workspace reply exceeded the 256 KiB byte limit.', 'scriptorium-ai-provider-for-codex' ),
+			array( 'status' => 502 )
 		);
 	}
 
@@ -445,98 +428,46 @@ final class CodexTextGenerationModel extends AbstractApiBasedModel implements Te
 	}
 
 	/**
-	 * Maps a Workspace runtime failure to an allowlisted private error code.
-	 *
-	 * @param RuntimeRequestException $exception Runtime failure.
-	 * @return string
+	 * Keep the sidecar's structured reason across the SDK boundary. A
+	 * gateway or shared-bearer rejection never implies a lost user login.
 	 */
-	private static function workspace_error_code( RuntimeRequestException $exception ): string {
-		$code   = sanitize_key( $exception->get_runtime_error_code() );
+	private static function workspace_error( RuntimeRequestException $exception ): WP_Error {
+		$code   = $exception->get_runtime_error_code();
 		$status = $exception->get_status_code();
-		$allowed = [ 'auth_required', 'request_timeout', 'invalid_request', 'workspace_unavailable', 'workspace_generation_failed', 'connector_not_approved', 'runtime_unavailable' ];
-
-		if ( 'wpai_connector_not_approved' === $code ) {
-			return 'connector_not_approved';
-		}
-
-		if ( in_array( $code, $allowed, true ) ) {
-			return $code;
-		}
-
-		if ( 504 === $status || 'request_timeout' === $code ) {
-			return 'request_timeout';
-		}
-
-		if ( 400 === $status ) {
-			return 'invalid_request';
-		}
-
-		if ( 409 === $status || 'session_revision_mismatch' === $code ) {
-			return 'workspace_unavailable';
-		}
-
-		if ( 401 === $status || 403 === $status ) {
-			return 'auth_required';
-		}
-
-		if ( 0 === $status ) {
-			return 'runtime_unavailable';
-		}
-
-		return 'workspace_generation_failed';
-	}
-
-	/**
-	 * Returns a fixed, content-free Workspace error message.
-	 *
-	 * @param string $error_code Allowlisted error code.
-	 * @return string
-	 */
-	private static function workspace_error_message( string $error_code ): string {
-		switch ( $error_code ) {
-			case 'auth_required':
-				return esc_html__( 'The local Codex runtime no longer has a stored ChatGPT or Codex login for your WordPress account. Reconnect your account to refresh billing and model access.', 'scriptorium-ai-provider-for-codex' );
-			case 'request_timeout':
-				return esc_html__( 'The Codex Workspace request timed out.', 'scriptorium-ai-provider-for-codex' );
-			case 'invalid_request':
-				return esc_html__( 'The Codex Workspace request was rejected.', 'scriptorium-ai-provider-for-codex' );
-			case 'workspace_unavailable':
-				return esc_html__( 'Codex Workspace is not available for this account or model. Refresh the connection or choose an available model.', 'scriptorium-ai-provider-for-codex' );
-			case 'connector_not_approved':
-				return esc_html__( 'WordPress AI Connector Approval blocked the Codex Workspace request. Approve the caller for the Codex connector or deactivate the Connector Approval experiment.', 'scriptorium-ai-provider-for-codex' );
-			case 'runtime_unavailable':
-				return esc_html__( 'The local Codex runtime is not reachable.', 'scriptorium-ai-provider-for-codex' );
-			default:
-				return esc_html__( 'The Codex Workspace request failed.', 'scriptorium-ai-provider-for-codex' );
-		}
-	}
-
-	/**
-	 * Flattens a prompt to the runtime text input field.
-	 *
-	 * @param array<int,Message> $prompt Prompt messages.
-	 * @return string
-	 */
-	private function flatten_prompt( array $prompt ): string {
-		$lines = [];
-
-		foreach ( $prompt as $message ) {
-			$parts = [];
-
-			foreach ( $message->getParts() as $part ) {
-				if ( null !== $part->getText() ) {
-					$parts[] = $part->getText();
-				}
+		if ( 'request_too_large' === $code ) {
+			if ( 413 === $status ) {
+				return History::input_error();
 			}
-
-			if ( [] === $parts ) {
-				continue;
+			if ( 502 === $status ) {
+				return self::output_size_error();
 			}
-
-			$lines[] = strtoupper( $message->getRole()->value ) . ': ' . implode( "\n", $parts );
 		}
 
-		return implode( "\n\n", $lines );
+		if ( Client::CONNECTOR_APPROVAL_ERROR_CODE === $code ) {
+			$code = 'connector_not_approved';
+		} elseif ( 'session_revision_mismatch' === $code ) {
+			$code = 'workspace_unavailable';
+		}
+
+		$errors = array(
+			'auth_required'           => array( 409, __( 'The local Codex runtime no longer has a stored ChatGPT or Codex login for your WordPress account. Reconnect your account to refresh billing and model access.', 'scriptorium-ai-provider-for-codex' ) ),
+			'unauthorized'            => array( 502, __( 'The sidecar rejected the shared bearer token. Ask an administrator to verify the runtime settings.', 'scriptorium-ai-provider-for-codex' ) ),
+			'forbidden'               => array( 502, __( 'The sidecar refused access. Ask an administrator to check the local runtime connection.', 'scriptorium-ai-provider-for-codex' ) ),
+			'invalid_json_output'     => array( 502, __( 'Codex returned invalid structured output for Workspace.', 'scriptorium-ai-provider-for-codex' ) ),
+			'response_too_large'      => array( 502, __( 'The runtime response exceeded the transport size limit.', 'scriptorium-ai-provider-for-codex' ) ),
+			'runtime_policy_rejected' => array( 502, __( 'Codex could not confirm the required runtime policy. Ask an administrator to run diagnostics.', 'scriptorium-ai-provider-for-codex' ) ),
+			'request_timeout'         => array( 504, __( 'The Codex Workspace request timed out.', 'scriptorium-ai-provider-for-codex' ) ),
+			'invalid_request'         => array( 400, __( 'The Codex Workspace request was rejected.', 'scriptorium-ai-provider-for-codex' ) ),
+			'workspace_unavailable'   => array( 409, __( 'Codex Workspace is not available for this account or model. Refresh the connection or choose an available model.', 'scriptorium-ai-provider-for-codex' ) ),
+			'connector_not_approved'  => array( 403, __( 'WordPress AI Connector Approval blocked the Codex Workspace request. Approve the caller for the Codex connector or deactivate the Connector Approval experiment.', 'scriptorium-ai-provider-for-codex' ) ),
+			'runtime_unavailable'     => array( 503, __( 'The local Codex runtime is not reachable.', 'scriptorium-ai-provider-for-codex' ) ),
+			'workspace_generation_failed' => array( 502, __( 'The Codex Workspace request failed.', 'scriptorium-ai-provider-for-codex' ) ),
+		);
+		if ( ! isset( $errors[ $code ] ) ) {
+			$fallback = array( 0 => 'runtime_unavailable', 400 => 'invalid_request', 409 => 'workspace_unavailable', 504 => 'request_timeout' );
+			$code = $fallback[ $status ] ?? 'workspace_generation_failed';
+		}
+		return new WP_Error( $code, $errors[ $code ][1], array( 'status' => $errors[ $code ][0] ) );
 	}
 
 	/**

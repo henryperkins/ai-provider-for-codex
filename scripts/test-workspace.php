@@ -272,10 +272,10 @@ $codex_assert(
 	'object' === $schema['type']
 	&& false === $schema['additionalProperties']
 	&& array( 'name', 'arguments', 'text' ) === $schema['required']
-	&& array( 'wpab__ai__search-content', 'wpab__ai__get-site-info' ) === $schema['properties']['name']['enum']
+	&& array( '', 'wpab__ai__search-content', 'wpab__ai__get-site-info' ) === $schema['properties']['name']['enum']
 	&& 'string' === $schema['properties']['arguments']['type']
 	&& 'string' === $schema['properties']['text']['type'],
-	'Decision schema has the exact three-field strict shape and declared enum.'
+	'Decision schema permits the plain answer and only declared tool names.'
 );
 
 // Valid call and answer forms.
@@ -527,6 +527,50 @@ $codex_assert(
 	'History projects grouped historic calls and responses by matching ID and name.'
 );
 
+// AI 1.6 compacts successful search and read results during replay.
+$summary = $codex_envelope( 'ai/search-content', 1, 'success', array() );
+unset( $summary['wp_tool_result']['data'] );
+$summary['wp_tool_result']['retrieval'] = array(
+	'kind' => 'search', 'query' => 'lake', 'requested' => null, 'examined' => 3,
+	'returned' => 2, 'withheld' => 1, 'metadata' => 'HIDDEN-MARKER',
+);
+$summary['wp_tool_result']['note'] = 'HIDDEN-MARKER';
+$project_summary = static function ( array $payload ) use ( $codex_call, $codex_result ) {
+	return History::project(
+		array(
+			new ModelMessage( array( $codex_call( 'past', 'wpab__ai__search-content', array( 'search' => 'lake' ) ) ) ),
+			new UserMessage( array( $codex_result( 'past', 'wpab__ai__search-content', $payload ) ) ),
+		),
+		Policy::SCOPE_SITE
+	);
+};
+$replay = $project_summary( $summary );
+$text   = is_array( $replay ) ? $replay[1]->getParts()[0]->getText() : '';
+$codex_assert(
+	false !== strpos( $text, '"retrieval":' ) && false !== strpos( $text, '"returned":2' )
+	&& false !== strpos( $text, '"trust":"untrusted"' ) && false === strpos( $text, 'HIDDEN-MARKER' )
+	&& false === strpos( $text, '"data":' ),
+	'Compacted search history keeps only safe summary fields and provenance.'
+);
+foreach ( array(
+	'wrong kind'    => array( 'retrieval' => array( 'kind' => 'read' ) ),
+	'bad count'     => array( 'retrieval' => array( 'returned' => -1 ) ),
+	'invalid query' => array( 'retrieval' => array( 'query' => str_repeat( 'x', 121 ) ) ),
+	'invalid user'  => array( 'provenance' => array( 'requested_by' => array( 'user_id' => '7oops' ) ) ),
+	'malformed'     => array( 'retrieval' => 'text' ),
+	'no summary'    => array( 'retrieval' => array() ),
+	'cross-user'    => array( 'provenance' => array( 'requested_by' => array( 'user_id' => 8 ) ) ),
+	'wrong site'    => array( 'provenance' => array( 'site' => 'https://other.test' ) ),
+	'wrong ability' => array( 'ability' => 'ai/get-site-info' ),
+	'mixed forms'   => array( 'data' => array( 'private' => 'secret' ) ),
+) as $label => $changes ) {
+	$bad = array_replace_recursive( $summary, array( 'wp_tool_result' => $changes ) );
+	if ( 'no summary' === $label ) {
+		unset( $bad['wp_tool_result']['retrieval'] );
+	}
+	$codex_assert( is_wp_error( $project_summary( $bad ) ), 'Refuse compacted history with ' . $label . '.' );
+}
+
 // Provenance, status and data minimization failures.
 $bad_envelopes = array(
 	'missing envelope'        => array( 'data' => array() ),
@@ -650,6 +694,18 @@ $codex_assert(
 );
 
 // Input byte limit.
+$boundary = static function ( string $extra ) {
+	// USER: a\nb + two newlines + MODEL: (18 bytes) and two-byte code points.
+	return History::project(
+		array(
+			new UserMessage( array( new MessagePart( 'a' ), new MessagePart( 'b' ) ) ),
+			new ModelMessage( array( new MessagePart( str_repeat( 'é', 524279 ) . $extra ) ) ),
+		),
+		Policy::SCOPE_GENERAL
+	);
+};
+$codex_assert( is_array( $boundary( '' ) ), 'Exactly 1 MiB of flattened UTF-8 history is accepted.' );
+$codex_assert( 'workspace_input_too_large' === $codex_error_code( $boundary( 'x' ) ), 'Role labels, part separators and message separators count toward the byte limit.' );
 $oversize = History::project(
 	array( new UserMessage( array( new MessagePart( str_repeat( 'a', History::MAX_INPUT_BYTES + 1 ) ) ) ) ),
 	Policy::SCOPE_GENERAL
