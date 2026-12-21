@@ -42,13 +42,15 @@ update_option( Settings::OPTION_RUNTIME_BASE_URL, $base );
 update_option( Settings::OPTION_RUNTIME_BEARER, 'inert-consumer-fixture' );
 HealthMonitor::record_success();
 
-if ( 'bridge' === ( $args[0] ?? '' ) ) {
+if ( in_array( $args[0] ?? '', [ 'bridge', 'bridge-workflows' ], true ) ) {
 	// The installed provider must reach its real Python HTTP server. Leave
 	// connection setup to the caller and do not install the transport fixture.
 	if ( ! getenv( 'CODEX_BRIDGE_TEST' ) ) {
 		throw new RuntimeException( 'The isolated sidecar fixture is required.' );
 	}
 	$model = 'gpt-5.5';
+	// The scripted image service returns delivery.py's checksum-valid fixture C.
+	$png = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGPkUbJgYGBgYmBg2OP0CwAIeAJieHFEfQAAAABJRU5ErkJggg==';
 	return;
 }
 

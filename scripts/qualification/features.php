@@ -317,4 +317,5 @@ echo 'FEATURES ' . wp_json_encode( [
 		'embedding_classification' => $vectors->get_error_code(),
 	],
 ] ) . "\n";
-echo "LIMITATIONS: The Codex provider cannot serve Workspace chat in either scope, speech, image editing or embeddings.\n";
+// This fixture link carries no workflow evidence, so this all-features result is the unqualified default.
+echo "LIMITATIONS: Without verified workflow evidence, the Codex provider cannot serve Workspace chat in either scope or image editing. It cannot serve speech or embeddings.\n";

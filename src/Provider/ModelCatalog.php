@@ -28,11 +28,11 @@ if ( ! defined( 'ABSPATH' ) ) {
 final class ModelCatalog implements ModelMetadataDirectoryInterface {
 
 	/**
-	 * Cached catalog payload for the current request.
+	 * Cached catalog payloads keyed by user ID for the current request.
 	 *
-	 * @var array<string,mixed>|null
+	 * @var array<int,array<string,mixed>>
 	 */
-	private $catalog;
+	private $catalogs = array();
 
 	/**
 	 * Returns model metadata for all configured models.
@@ -40,7 +40,14 @@ final class ModelCatalog implements ModelMetadataDirectoryInterface {
 	 * @return array<int,ModelMetadata>
 	 */
 	public function listModelMetadata(): array {
-		return array_map( [ $this, 'create_metadata' ], $this->get_catalog()['models'] );
+		$catalog  = $this->get_catalog();
+		$metadata = array();
+
+		foreach ( $catalog['models'] as $model ) {
+			$metadata[] = $this->create_metadata( $model, true === $catalog['codex_image_edit'] );
+		}
+
+		return $metadata;
 	}
 
 	/**
@@ -68,17 +75,27 @@ final class ModelCatalog implements ModelMetadataDirectoryInterface {
 			);
 		}
 
-		return $this->create_metadata( $model );
+		return $this->create_metadata( $model, true === $this->get_catalog()['codex_image_edit'] );
 	}
 
 	/**
 	 * Builds a metadata object for a model.
 	 *
+	 * The image model accepts a text and image prompt only when the user can
+	 * refine images with Codex; plain text prompts are always accepted.
+	 *
 	 * @param array{id:string,label:string,kind?:string} $model Model entry.
+	 * @param bool                                       $image_edit Whether verified image editing is available.
 	 * @return ModelMetadata
 	 */
-	private function create_metadata( array $model ): ModelMetadata {
+	private function create_metadata( array $model, bool $image_edit = false ): ModelMetadata {
 		if ( 'image' === (string) ( $model['kind'] ?? 'text' ) ) {
+			$input_groups = [ [ ModalityEnum::text() ] ];
+
+			if ( $image_edit && ModelCatalogState::IMAGE_MODEL_ID === $model['id'] ) {
+				$input_groups[] = [ ModalityEnum::text(), ModalityEnum::image() ];
+			}
+
 			return new ModelMetadata(
 				$model['id'],
 				$model['label'],
@@ -87,7 +104,7 @@ final class ModelCatalog implements ModelMetadataDirectoryInterface {
 					CapabilityEnum::chatHistory(),
 				],
 				[
-					new SupportedOption( OptionEnum::inputModalities(), [ [ ModalityEnum::text() ] ] ),
+					new SupportedOption( OptionEnum::inputModalities(), $input_groups ),
 					new SupportedOption( OptionEnum::outputModalities(), [ [ ModalityEnum::image() ] ] ),
 					new SupportedOption( OptionEnum::outputFileType(), [ FileTypeEnum::inline() ] ),
 					new SupportedOption( OptionEnum::systemInstruction() ),
@@ -126,11 +143,17 @@ final class ModelCatalog implements ModelMetadataDirectoryInterface {
 	 * @return array<string,mixed>
 	 */
 	private function get_catalog(): array {
-		if ( null === $this->catalog ) {
-			$this->catalog = ModelCatalogState::get_effective_catalog();
+		$user_id = get_current_user_id();
+
+		if ( ! isset( $this->catalogs[ $user_id ] ) ) {
+			$catalog = ModelCatalogState::get_effective_catalog( $user_id );
+			// Cached for the request like the model list; the image model
+			// rechecks editing availability at generation time.
+			$catalog['codex_image_edit'] = ImageEditing::is_available( $user_id );
+			$this->catalogs[ $user_id ]  = $catalog;
 		}
 
-		return $this->catalog;
+		return $this->catalogs[ $user_id ];
 	}
 
 	/**

@@ -31,6 +31,8 @@ final class SiteSettings {
 	 * @return void
 	 */
 	public static function register_page(): void {
+		add_action( 'admin_notices', [ self::class, 'render_workspace_policy_notice' ] );
+
 		$hook = add_options_page(
 			__( 'Codex Provider', 'scriptorium-ai-provider-for-codex' ),
 			__( 'Codex Provider', 'scriptorium-ai-provider-for-codex' ),
@@ -50,6 +52,30 @@ final class SiteSettings {
 				}
 			);
 		}
+	}
+
+	/**
+	 * Shows the effective Codex Workspace output policy on the Workspace screen.
+	 *
+	 * @return void
+	 */
+	public static function render_workspace_policy_notice(): void {
+		$screen = function_exists( 'get_current_screen' ) ? get_current_screen() : null;
+
+		if ( ! $screen || 'toplevel_page_ai-workspace' !== (string) $screen->id ) {
+			return;
+		}
+
+		$summary = \AIProviderForCodex\Workspace\Policy::describe_output_policy( get_current_user_id() );
+
+		if ( empty( $summary['show'] ) || '' === (string) $summary['message'] ) {
+			return;
+		}
+		?>
+		<div class="notice notice-<?php echo esc_attr( ! empty( $summary['available'] ) ? 'info' : 'warning' ); ?>">
+			<p><?php echo esc_html( (string) $summary['message'] ); ?></p>
+		</div>
+		<?php
 	}
 
 	/**
@@ -274,6 +300,36 @@ final class SiteSettings {
 				'default'           => Settings::allowed_models_as_text(),
 			]
 		);
+
+		register_setting(
+			\AIProviderForCodex\SLUG,
+			Settings::OPTION_WORKSPACE_ENABLED,
+			[
+				'type'              => 'string',
+				'sanitize_callback' => [ Settings::class, 'sanitize_workspace_enabled' ],
+				'default'           => '1',
+			]
+		);
+
+		register_setting(
+			\AIProviderForCodex\SLUG,
+			Settings::OPTION_IMAGE_EDITING_ENABLED,
+			[
+				'type'              => 'string',
+				'sanitize_callback' => [ Settings::class, 'sanitize_image_editing_enabled' ],
+				'default'           => '1',
+			]
+		);
+
+		register_setting(
+			\AIProviderForCodex\SLUG,
+			Settings::OPTION_WORKSPACE_OUTPUT_POLICY,
+			[
+				'type'              => 'string',
+				'sanitize_callback' => [ Settings::class, 'sanitize_workspace_output_policy' ],
+				'default'           => Settings::WORKSPACE_OUTPUT_POLICY_REQUIRED,
+			]
+		);
 	}
 
 	/**
@@ -423,6 +479,31 @@ final class SiteSettings {
 											<?php endforeach; ?>
 										</div>
 									<?php endif; ?>
+								</div>
+								<div class="codex-provider-field">
+									<input type="hidden" name="<?php echo esc_attr( Settings::OPTION_WORKSPACE_ENABLED ); ?>" value="0" />
+									<label for="<?php echo esc_attr( Settings::OPTION_WORKSPACE_ENABLED ); ?>">
+										<input id="<?php echo esc_attr( Settings::OPTION_WORKSPACE_ENABLED ); ?>" name="<?php echo esc_attr( Settings::OPTION_WORKSPACE_ENABLED ); ?>" type="checkbox" value="1" <?php checked( Settings::is_workspace_enabled() ); ?> />
+										<?php esc_html_e( 'Allow AI Workspace when verified capabilities are available', 'scriptorium-ai-provider-for-codex' ); ?>
+									</label>
+									<p class="description"><?php esc_html_e( 'Default follows each user\'s verified Codex snapshot. Turning this off disables Workspace immediately and does not grant unsupported capabilities.', 'scriptorium-ai-provider-for-codex' ); ?></p>
+								</div>
+								<div class="codex-provider-field">
+									<label for="<?php echo esc_attr( Settings::OPTION_WORKSPACE_OUTPUT_POLICY ); ?>"><?php esc_html_e( 'Workspace output policy', 'scriptorium-ai-provider-for-codex' ); ?></label>
+									<select id="<?php echo esc_attr( Settings::OPTION_WORKSPACE_OUTPUT_POLICY ); ?>" name="<?php echo esc_attr( Settings::OPTION_WORKSPACE_OUTPUT_POLICY ); ?>">
+										<option value="<?php echo esc_attr( Settings::WORKSPACE_OUTPUT_POLICY_REQUIRED ); ?>" <?php selected( Settings::get_workspace_output_policy(), Settings::WORKSPACE_OUTPUT_POLICY_REQUIRED ); ?>><?php esc_html_e( 'Require the Workspace output maximum (16,384 tokens per model round)', 'scriptorium-ai-provider-for-codex' ); ?></option>
+										<option value="<?php echo esc_attr( Settings::WORKSPACE_OUTPUT_POLICY_MODEL_DEFAULT ); ?>" <?php selected( Settings::get_workspace_output_policy(), Settings::WORKSPACE_OUTPUT_POLICY_MODEL_DEFAULT ); ?>><?php esc_html_e( 'Use the Codex model default for Workspace', 'scriptorium-ai-provider-for-codex' ); ?></option>
+									</select>
+									<p class="description"><?php esc_html_e( 'Use the Codex model default for Workspace. The 16,384-token maximum will not be enforced.', 'scriptorium-ai-provider-for-codex' ); ?></p>
+									<p class="description"><?php esc_html_e( 'The required policy stays strict when a site filters wpai_workspace_max_output_tokens or when the runtime does not enforce the maximum.', 'scriptorium-ai-provider-for-codex' ); ?></p>
+								</div>
+								<div class="codex-provider-field">
+									<input type="hidden" name="<?php echo esc_attr( Settings::OPTION_IMAGE_EDITING_ENABLED ); ?>" value="0" />
+									<label for="<?php echo esc_attr( Settings::OPTION_IMAGE_EDITING_ENABLED ); ?>">
+										<input id="<?php echo esc_attr( Settings::OPTION_IMAGE_EDITING_ENABLED ); ?>" name="<?php echo esc_attr( Settings::OPTION_IMAGE_EDITING_ENABLED ); ?>" type="checkbox" value="1" <?php checked( Settings::is_image_editing_enabled() ); ?> />
+										<?php esc_html_e( 'Allow Codex image editing when verified capabilities are available', 'scriptorium-ai-provider-for-codex' ); ?>
+									</label>
+									<p class="description"><?php esc_html_e( 'Default follows verified runtime editing support. Turning this off disables editing immediately; image generation is unaffected.', 'scriptorium-ai-provider-for-codex' ); ?></p>
 								</div>
 								<div class="codex-provider-actions">
 									<?php submit_button( __( 'Save settings', 'scriptorium-ai-provider-for-codex' ), 'primary', 'submit', false ); ?>

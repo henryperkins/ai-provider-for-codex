@@ -10,6 +10,7 @@ declare( strict_types=1 );
 namespace AIProviderForCodex\Admin;
 
 use WordPress\AI\Connector_Approval\Approvals_Store;
+use WordPress\AI\Connector_Approval\Caller_Identifier;
 use WordPress\AI\Experiments\Connector_Approval\Connector_Approval as ConnectorApprovalExperiment;
 
 if ( ! defined( 'ABSPATH' ) ) {
@@ -99,6 +100,30 @@ final class ConnectorApprovalIntegration {
 
 		$store->remove_pending( $store->pending_key( $plugin_basename, self::CONNECTOR_ID ) );
 		update_option( self::OPTION_SELF_APPROVAL_SEEDED, $plugin_basename, false );
+	}
+
+	/**
+	 * Rechecks the consuming extension's approval after a private model call.
+	 * Use the same caller identification as the WordPress AI HTTP guard so
+	 * direct AI calls and MCP-mediated calls retain their separate approvals.
+	 *
+	 * @return bool
+	 */
+	public static function current_consumer_is_approved(): bool {
+		if ( ! self::is_connector_approval_enabled() ) {
+			return true;
+		}
+		if ( ! class_exists( Caller_Identifier::class ) || ! class_exists( Approvals_Store::class ) ) {
+			return false;
+		}
+
+		try {
+			$provider = plugin_basename( \AIProviderForCodex\PLUGIN_FILE );
+			$caller = ( new Caller_Identifier() )->identify( array( Caller_Identifier::TYPE_PLUGIN . ':' . explode( '/', $provider )[0] ) );
+			return null === $caller || ( new Approvals_Store() )->is_approved( $caller['basename'], self::CONNECTOR_ID );
+		} catch ( \Throwable $exception ) {
+			return false;
+		}
 	}
 
 	/**

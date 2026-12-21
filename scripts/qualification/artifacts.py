@@ -84,20 +84,31 @@ def freeze(temp, out):
     extras = [HARNESS / name for name in (
         "artifacts.py", "codex_release.py", "run.py", "test_runner.py", "inputs.json", "Dockerfile", "site.sh",
         "registry.php", "fixture.php", "consumers.php", "features.php", "checks.sh", "bridge.py",
-        "browser.Dockerfile", "browser.sh", "browser.php", "browser.js",
+        "browser.Dockerfile", "browser.sh", "browser.php", "browser.js", "browser-setup.php", "workflows.php",
     )] + [PROBE / name for name in (
         "releases.json", "interfaces.py", "sdk-lock.json", "sdk_clients.py", "sdk_client.mjs", "fixture-tls.sh", "delivery.py",
-    )] + [Path("docs/compatibility-2026-12-20.md")]
+    )] + [Path("docs/compatibility-2026-12-20.md")] + [Path(name) for name in (
+        # Workspace and image editing candidate files, named one by one until committed.
+        "src/Workspace/DecisionCodec.php", "src/Workspace/History.php", "src/Workspace/Integration.php",
+        "src/Workspace/ModelClient.php", "src/Workspace/Policy.php", "src/Workspace/Round.php", "src/Workspace/ToolSet.php",
+        "src/Provider/WorkflowCapabilities.php", "src/Provider/ImageEditing.php", "src/Provider/LegacyImageGenerationAbility.php",
+        "src/Models/ImageReference.php", "src/Models/ImageReferenceException.php",
+        "sidecar/app/image_edit.py", "sidecar/scripts/image-edit-requirements.lock",
+        "scripts/test-image-edit.php", "scripts/test-workspace.php",
+        "sidecar/scripts/test-image-edit.py", "sidecar/scripts/test-workspace.py",
+    )]
     git("add", "--", *(str(p) for p in extras if (ROOT / p).is_file()), env=env)
     tree = git("write-tree", env=env).decode().strip()
     patch = out / "source.patch"
     patch.write_bytes(git("diff", "--cached", "--binary", "--no-ext-diff", "--no-textconv", revision, env=env))
     source = temp / "source"
     export(tree, source, temp / "source.tar", timestamp, env)
-    # Run the LF copy of the repository guard against the original checkout (also on WSL).
+    # Run the LF copy of the repository guard against the original checkout (also on WSL),
+    # read through the candidate index: an untracked release file outside the explicit
+    # extras above would be silently missing from the candidate, so it still fails.
     git_dir = git("rev-parse", "--absolute-git-dir").decode().strip()
     subprocess.run(["bash", "scripts/check-untracked-release-paths.sh"], check=True, cwd=source,
-                   env=dict(os.environ, GIT_DIR=git_dir, GIT_WORK_TREE=str(ROOT)))
+                   env=dict(env, GIT_DIR=git_dir, GIT_WORK_TREE=str(ROOT)))
     write_manifest(out / "source.sha256", manifest(source))
     save(out / "source.json", {"revision": revision, "tree": tree, "timestamp": int(timestamp),
                                "patch_sha256": sha256(patch), "manifest_sha256": sha256(out / "source.sha256")})

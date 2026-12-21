@@ -40,6 +40,23 @@ final class Client {
 	private const TEXT_GENERATION_TIMEOUT = 360;
 
 	/**
+	 * Private endpoints that require a literal loopback origin and bounded reads.
+	 */
+	private const WORKSPACE_PATH = '/v1/responses/workspace';
+
+	private const IMAGE_EDIT_PATH = '/v1/responses/image/edit';
+
+	private const WORKSPACE_RESPONSE_LIMIT = 2097152;
+
+	private const IMAGE_EDIT_RESPONSE_LIMIT = 12582912;
+
+	/** Matches the sidecar's WORKSPACE_MAX_REQUEST_BYTES. */
+	private const WORKSPACE_REQUEST_LIMIT = 8388608;
+
+	/** Matches the sidecar's image_edit.MAX_REQUEST_BYTES. */
+	private const IMAGE_EDIT_REQUEST_LIMIT = 12582912;
+
+	/**
 	 * Sends a GET request.
 	 *
 	 * @param string              $path Relative runtime path.
@@ -84,8 +101,14 @@ final class Client {
 	 */
 	public function request( string $method, string $path, array $body = [], array $query = [], bool $record_health = true, ?RequestOptions $options = null ): array {
 		$method   = strtoupper( $method );
+		$raw_path = $path;
 		$path     = '/' . ltrim( $path, '/' );
+		$private  = self::is_private_path_candidate( $raw_path, $path );
 		$base_url = Settings::get_base_url();
+
+		if ( $private ) {
+			self::assert_private_request( $raw_path, $path, $query, $base_url );
+		}
 
 		if ( '' === $base_url ) {
 			throw self::runtime_exception( esc_html__( 'The Codex runtime URL is not configured.', 'scriptorium-ai-provider-for-codex' ) );
@@ -95,10 +118,22 @@ final class Client {
 			throw self::runtime_exception( esc_html__( 'The local Codex runtime settings are incomplete.', 'scriptorium-ai-provider-for-codex' ) );
 		}
 
-		$body_json = [] === $body ? '' : wp_json_encode( $body );
+		// Base64 image data is mostly slashes-free, but escaping every "/" as
+		// "\/" grows the edit body for no benefit; the sidecar decodes both.
+		$json_flags = self::IMAGE_EDIT_PATH === $path ? JSON_UNESCAPED_SLASHES : 0;
+		$body_json  = [] === $body ? '' : wp_json_encode( $body, $json_flags );
 
 		if ( false === $body_json ) {
 			throw self::runtime_exception( esc_html__( 'The runtime request body could not be encoded as JSON.', 'scriptorium-ai-provider-for-codex' ) );
+		}
+
+		if ( $private && strlen( (string) $body_json ) > self::request_limit_for_path( $path ) ) {
+			throw new RuntimeRequestException(
+				esc_html__( 'The Codex request exceeded the allowed size.', 'scriptorium-ai-provider-for-codex' ),
+				413,
+				'request_too_large',
+				''
+			);
 		}
 
 		$url = $base_url . $path;
@@ -125,7 +160,11 @@ final class Client {
 			'headers' => $headers,
 			'timeout' => $timeout,
 		];
-		if ( null !== $options && null !== $options->getMaxRedirects() ) {
+
+		if ( $private ) {
+			$args['redirection'] = 0;
+			$args['limit_response_size'] = self::response_limit_for_path( $path );
+		} elseif ( null !== $options && null !== $options->getMaxRedirects() ) {
 			$args['redirection'] = $options->getMaxRedirects();
 		}
 
@@ -136,6 +175,15 @@ final class Client {
 		$response = wp_remote_request( $url, $args );
 
 		if ( is_wp_error( $response ) ) {
+			if ( $private ) {
+				$cause = strtolower( (string) $response->get_error_message() );
+				$code  = self::is_connector_approval_error( $response )
+					? self::CONNECTOR_APPROVAL_ERROR_CODE
+					: ( self::string_contains( $cause, 'timed out' ) || self::string_contains( $cause, 'curl error 28' ) ? 'request_timeout' : 'runtime_unavailable' );
+
+				// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- Fixed private error; no transport cause is retained.
+				throw self::private_failure( 0, $code, $record_health );
+			}
 			$message = self::normalize_transport_error_message( $response, $url, $timeout );
 			if ( $record_health ) {
 				if ( self::is_connector_approval_error( $response ) ) {
@@ -154,14 +202,263 @@ final class Client {
 			);
 		}
 
+		$status_code = (int) wp_remote_retrieve_response_code( $response );
+		$raw_body    = (string) wp_remote_retrieve_body( $response );
+
+		if ( $private && self::response_exceeds_limit( $response, $raw_body, self::response_limit_for_path( $path ) ) ) {
+			if ( $record_health ) {
+				HealthMonitor::record_failure( __( 'The local Codex runtime returned an oversized response.', 'scriptorium-ai-provider-for-codex' ) );
+			}
+			throw new RuntimeRequestException(
+				esc_html__( 'The local Codex runtime returned an oversized response.', 'scriptorium-ai-provider-for-codex' ),
+				502,
+				'response_too_large',
+				''
+			);
+		}
+
+		if ( $private ) {
+			return self::process_private_response( $status_code, $raw_body, $record_health );
+		}
+
 		return $this->process_response(
-			(int) wp_remote_retrieve_response_code( $response ),
-			(string) wp_remote_retrieve_body( $response ),
+			$status_code,
+			$raw_body,
 			(string) wp_remote_retrieve_response_message( $response ),
 			$url,
 			$path,
 			$record_health
 		);
+	}
+
+	/**
+	 * A private workflow must never retain an arbitrary runtime error message,
+	 * code, reason phrase, payload or transport cause in the health cache or an
+	 * exception, even if an old runtime returns such details.
+	 *
+	 * @param int    $status HTTP status.
+	 * @param string $body Bounded response body.
+	 * @param bool   $record_health Whether to update runtime health.
+	 * @return array<string,mixed>
+	 */
+	private static function process_private_response( int $status, string $body, bool $record_health ): array {
+		$payload = '' === $body ? array() : json_decode( $body, true );
+		if ( $status < 200 || $status >= 300 ) {
+			$error = $status >= 400 && is_array( $payload ) && is_array( $payload['error'] ?? null ) ? $payload['error'] : array();
+			$code  = RuntimeRequestException::PROXY_RESPONSE;
+			if ( isset( $error['code'] ) || isset( $error['message'] ) ) {
+				$known = array(
+					'auth_required', 'unauthorized', 'forbidden', 'not_found', 'session_revision_mismatch',
+					'workspace_unavailable', 'image_edit_unavailable', 'invalid_request', 'invalid_json_output',
+					'invalid_reference', 'request_too_large', 'request_timeout', 'image_edit_failed',
+					'workspace_generation_failed', 'runtime_error', 'runtime_policy_rejected', 'response_too_large',
+				);
+				$code = in_array( $error['code'] ?? null, $known, true ) ? (string) $error['code'] : 'runtime_error';
+			}
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The helper constructs only fixed, escaped messages.
+			throw self::private_failure( $status, $code, $record_health );
+		}
+
+		if ( '' !== $body && JSON_ERROR_NONE !== json_last_error() ) {
+			// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- The helper constructs only fixed, escaped messages.
+			throw self::private_failure( $status, 'invalid_json', $record_health );
+		}
+
+		if ( $record_health ) {
+			HealthMonitor::record_success();
+		}
+		return is_array( $payload ) ? $payload : array();
+	}
+
+	/**
+	 * Builds a content-free private boundary failure with its actionable code.
+	 *
+	 * @param int    $status HTTP status, or zero for a transport failure.
+	 * @param string $code Allowlisted error code.
+	 * @param bool   $record_health Whether to update runtime health.
+	 * @return RuntimeRequestException
+	 */
+	private static function private_failure( int $status, string $code, bool $record_health ): RuntimeRequestException {
+		switch ( $code ) {
+			case self::CONNECTOR_APPROVAL_ERROR_CODE:
+				$message = __( 'WordPress AI Connector Approval blocked the local Codex request. Review the caller in Tools > Connector Approvals.', 'scriptorium-ai-provider-for-codex' );
+				break;
+			case 'auth_required':
+				$message = __( 'The local Codex runtime requires a new account connection.', 'scriptorium-ai-provider-for-codex' );
+				break;
+			case 'request_timeout':
+				$message = __( 'The local Codex runtime request timed out.', 'scriptorium-ai-provider-for-codex' );
+				break;
+			case 'runtime_unavailable':
+				$message = __( 'The local Codex runtime is not reachable.', 'scriptorium-ai-provider-for-codex' );
+				break;
+			case RuntimeRequestException::PROXY_RESPONSE:
+				$message = sprintf(
+					/* translators: %d: HTTP status. */
+					__( 'The local Codex runtime returned HTTP %d without a valid sidecar response.', 'scriptorium-ai-provider-for-codex' ),
+					$status
+				);
+				break;
+			case 'invalid_json':
+				$message = __( 'The local Codex runtime returned invalid JSON.', 'scriptorium-ai-provider-for-codex' );
+				break;
+			default:
+				$message = __( 'The local Codex runtime refused the private workflow request.', 'scriptorium-ai-provider-for-codex' );
+				break;
+		}
+
+		if ( $record_health ) {
+			if ( self::CONNECTOR_APPROVAL_ERROR_CODE === $code ) {
+				HealthMonitor::record_connector_unapproved( $message );
+			} elseif ( $status < 200 || $status >= 500 || in_array( $status, array( 401, 403 ), true ) || in_array( $code, array( RuntimeRequestException::PROXY_RESPONSE, 'invalid_json' ), true ) ) {
+				HealthMonitor::record_failure( $message );
+			}
+		}
+		// phpcs:ignore WordPress.Security.EscapeOutput.ExceptionNotEscaped -- This diagnostic message is fixed text and is never rendered as HTML.
+		return new RuntimeRequestException( esc_html( $message ), $status, $code, $message );
+	}
+
+	/**
+	 * Whether a request path is one of the private workflow endpoints, including
+	 * malformed lookalikes that must be rejected rather than downgraded.
+	 *
+	 * @param string $raw_path Original path.
+	 * @param string $path Normalized path.
+	 * @return bool
+	 */
+	private static function is_private_path_candidate( string $raw_path, string $path ): bool {
+		foreach ( [ self::WORKSPACE_PATH, self::IMAGE_EDIT_PATH ] as $private_path ) {
+			if (
+				$raw_path === $private_path
+				|| $path === $private_path
+				|| false !== strpos( $raw_path, $private_path )
+				|| false !== strpos( $path, $private_path )
+			) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Validates a private endpoint before any bearer token or body is attached.
+	 *
+	 * @param string              $raw_path Original path.
+	 * @param string              $path Normalized path.
+	 * @param array<string,mixed> $query Query args.
+	 * @param string              $base_url Configured base URL.
+	 * @return void
+	 */
+	private static function assert_private_request( string $raw_path, string $path, array $query, string $base_url ): void {
+		if ( $raw_path !== $path || ! in_array( $path, [ self::WORKSPACE_PATH, self::IMAGE_EDIT_PATH ], true ) ) {
+			throw self::private_request_exception( esc_html__( 'The Codex workflow request path is not allowed.', 'scriptorium-ai-provider-for-codex' ) );
+		}
+
+		if ( [] !== $query ) {
+			throw self::private_request_exception( esc_html__( 'The Codex workflow request must not include query parameters.', 'scriptorium-ai-provider-for-codex' ) );
+		}
+
+		if ( defined( 'WP_PROXY_HOST' ) && '' !== trim( (string) constant( 'WP_PROXY_HOST' ) ) ) {
+			throw self::private_request_exception( esc_html__( 'The Codex workflow request refuses a configured forwarding proxy.', 'scriptorium-ai-provider-for-codex' ) );
+		}
+
+		self::assert_literal_loopback_origin( $base_url );
+	}
+
+	/**
+	 * Requires an uncredentialed literal loopback HTTP origin with an explicit valid port.
+	 *
+	 * @param string $base_url Configured base URL.
+	 * @return void
+	 */
+	private static function assert_literal_loopback_origin( string $base_url ): void {
+		if ( '' === $base_url || preg_match( '/[\s\x00-\x1f\x7f]/', $base_url ) ) {
+			throw self::private_request_exception( esc_html__( 'The Codex workflow request requires a literal loopback runtime origin.', 'scriptorium-ai-provider-for-codex' ) );
+		}
+
+		$parts = wp_parse_url( $base_url, -1 );
+
+		if ( ! is_array( $parts ) ) {
+			throw self::private_request_exception( esc_html__( 'The Codex workflow request requires a literal loopback runtime origin.', 'scriptorium-ai-provider-for-codex' ) );
+		}
+
+		$scheme = isset( $parts['scheme'] ) ? strtolower( (string) $parts['scheme'] ) : '';
+		$host   = isset( $parts['host'] ) ? (string) $parts['host'] : '';
+		$port   = isset( $parts['port'] ) ? (int) $parts['port'] : 0;
+		$path   = isset( $parts['path'] ) ? (string) $parts['path'] : '';
+		$valid_host = '127.0.0.1' === $host || '[::1]' === $host || '::1' === $host;
+
+		// wp_parse_url() already fails on ports above 65535.
+		if (
+			'http' !== $scheme
+			|| ! $valid_host
+			|| $port < 1
+			|| ( '' !== $path && '/' !== $path )
+			|| isset( $parts['user'] )
+			|| isset( $parts['pass'] )
+			|| isset( $parts['query'] )
+			|| isset( $parts['fragment'] )
+			|| false !== strpos( $base_url, '@' )
+		) {
+			throw self::private_request_exception( esc_html__( 'The Codex workflow request requires a literal loopback runtime origin.', 'scriptorium-ai-provider-for-codex' ) );
+		}
+	}
+
+	/**
+	 * Creates a structured preflight error for a private endpoint.
+	 *
+	 * @param string $message Safe user-facing message.
+	 * @return RuntimeRequestException
+	 */
+	private static function private_request_exception( string $message ): RuntimeRequestException {
+		return new RuntimeRequestException( $message, 0, 'invalid_request', '' );
+	}
+
+	/**
+	 * Returns the response byte limit for a private endpoint.
+	 *
+	 * @param string $path Normalized path.
+	 * @return int
+	 */
+	private static function response_limit_for_path( string $path ): int {
+		return self::IMAGE_EDIT_PATH === $path ? self::IMAGE_EDIT_RESPONSE_LIMIT : self::WORKSPACE_RESPONSE_LIMIT;
+	}
+
+	/**
+	 * Returns the request body byte limit for a private endpoint; it matches the sidecar's bound.
+	 *
+	 * @param string $path Normalized path.
+	 * @return int
+	 */
+	private static function request_limit_for_path( string $path ): int {
+		return self::IMAGE_EDIT_PATH === $path ? self::IMAGE_EDIT_REQUEST_LIMIT : self::WORKSPACE_REQUEST_LIMIT;
+	}
+
+	/**
+	 * Whether a response body or declared length exceeds the bounded read limit.
+	 *
+	 * @param array<string,mixed> $response HTTP response.
+	 * @param string              $body Decoded body text.
+	 * @param int                 $limit Byte limit.
+	 * @return bool
+	 */
+	private static function response_exceeds_limit( array $response, string $body, int $limit ): bool {
+		if ( strlen( $body ) > $limit ) {
+			return true;
+		}
+
+		$headers = isset( $response['headers'] ) && is_array( $response['headers'] ) ? $response['headers'] : array();
+		$declared = null;
+
+		foreach ( $headers as $name => $value ) {
+			if ( 'content-length' === strtolower( (string) $name ) ) {
+				$declared = (int) ( is_array( $value ) ? reset( $value ) : $value );
+				break;
+			}
+		}
+
+		return null !== $declared && $declared > $limit;
 	}
 
 	/**

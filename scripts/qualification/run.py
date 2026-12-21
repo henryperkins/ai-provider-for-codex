@@ -26,6 +26,115 @@ QUALIFIED = "0.179.0"
 PUBLISHED = "85e490f340d6cc6c80875a3deeb225dbc0c0bb66"
 RELEASE_SHA = "9b85178eedf590a27abe236ce82b9fe5556af130d2956b0c01118677ec810a6d"
 LATEST = ("7.2", "8.4", "1.6.0", "0.7.4")
+WORKFLOWS = ("general", "site", "image_edit")
+# Chat reports each output policy separately. Editing has one: the verified edit contract.
+WORKFLOW_POLICIES = {"general": ("required", "model_default"), "site": ("required", "model_default"),
+                     "image_edit": ("verified_edit",)}
+# Each test type can report only its own kind of success, so a fixture or a
+# simulated receipt can never stand in for the real CLI or a live account.
+WORKFLOW_SUCCESS = {"fixture": "simulated_success", "browser": "simulated_success",
+                    "cli": "scripted_success", "live": "authenticated_success"}
+WORKFLOW_OUTCOMES = ("expected_refusal", "failed", "skipped", "inconclusive")
+WORKFLOW_CALLS = ("workspace", "text", "image", "image_edit")
+UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def browser_workflow_calls(intercepted, reported):
+    """Match each runtime call browser.php intercepted during the browser workflow
+    pass to a Request Log row the browser read back, by kind and request ID.
+    Editing is withheld, so any edit call fails even when both sides agree."""
+    calls = []
+    for line in intercepted:
+        kind, _, request_id = line.partition(" ")
+        if kind not in WORKFLOW_CALLS[:3] or not UUID.fullmatch(request_id):
+            raise ValueError(f"Unexpected intercepted workflow call: {line!r}")
+        calls.append((kind, request_id))
+    if not isinstance(reported, list) or not all(
+            isinstance(row, list) and len(row) == 2 and all(isinstance(value, str) for value in row) for row in reported):
+        raise ValueError("Malformed browser workflow calls")
+    if len(set(calls)) != len(calls) or sorted(calls) != sorted(tuple(row) for row in reported):
+        raise ValueError("Browser workflow calls do not match the intercepted runtime calls")
+    counts = {kind: sum(1 for call in calls if call[0] == kind) for kind in WORKFLOW_CALLS}
+    if not counts["workspace"] or not counts["image"]:
+        raise ValueError("The browser workflow pass made no Workspace or image call")
+    return counts
+
+
+def workflow_record(data, step):
+    """Validate one workflow evidence record and tag it with the step that produced it."""
+    fields = ("workflow", "source", "outcome", "policy")
+    if not isinstance(data, dict) or not all(isinstance(data.get(key), str) for key in fields):
+        raise ValueError("Malformed workflow evidence")
+    workflow, source, outcome, policy = (data[key] for key in fields)
+    if (workflow not in WORKFLOWS or source not in WORKFLOW_SUCCESS
+            or outcome not in (WORKFLOW_SUCCESS[source], *WORKFLOW_OUTCOMES)
+            or policy not in WORKFLOW_POLICIES[workflow]):
+        raise ValueError(f"Malformed workflow evidence: {workflow}/{source}/{outcome}/{policy}")
+    actions, reason, cap = data.get("actions", {}), data.get("reason", ""), data.get("capEnforced", False)
+    if not isinstance(actions, dict) or not all(
+            isinstance(key, str) and type(count) is int and count >= 0 for key, count in actions.items()):
+        raise ValueError("Workflow action counts must be non-negative integers")
+    if not isinstance(reason, str) or (outcome != WORKFLOW_SUCCESS[source] and not reason):
+        raise ValueError("Workflow evidence other than a success must name its reason")
+    if type(cap) is not bool:
+        raise ValueError("Workflow capEnforced must be a boolean")
+    return {"workflow": workflow, "source": source, "outcome": outcome, "policy": policy,
+            "runtime": str(data.get("runtime", "")), "model": str(data.get("model", "")),
+            "actions": actions, "reason": reason, "capEnforced": cap, "step": step}
+
+
+def summarize_workflows(workflows, identity):
+    """Report each workflow and policy separately. A policy passes only with an
+    installed-browser pass and real CLI or live contract evidence, and strict
+    mode only when that runtime enforced the cap."""
+    for name in WORKFLOWS:
+        entry = workflows.setdefault(name, {"evidence": []})
+        policies = {}
+        for policy in WORKFLOW_POLICIES[name]:
+            rows = [row for row in entry["evidence"] if row["policy"] == policy]
+            if not rows:
+                continue
+            outcomes = {}
+            for row in rows:
+                key = row["source"] + ":" + row["outcome"]
+                outcomes[key] = outcomes.get(key, 0) + 1
+            browser = any(row["source"] == "browser" and row["outcome"] == WORKFLOW_SUCCESS["browser"] for row in rows)
+            contract = any(row["source"] in ("cli", "live") and row["outcome"] == WORKFLOW_SUCCESS[row["source"]]
+                           and (policy != "required" or row["capEnforced"]) for row in rows)
+            missing = ([] if browser else ["installed-browser pass"]) + ([] if contract else [
+                "real CLI contract evidence" + (" with an enforced cap" if policy == "required" else "")])
+            failures = sorted({row["reason"] for row in rows if row["outcome"] == "failed"})
+            policies[policy] = {"result": "failed" if failures else "insufficient" if missing else "passed",
+                                "missing": missing, "failures": failures, "outcomes": outcomes}
+        results = [value["result"] for value in policies.values()]
+        passed = [policy for policy, value in policies.items() if value["result"] == "passed"]
+        failed = "failed" in results
+        entry.update(identity, policies=policies, result="failed" if failed else "passed" if passed else "insufficient",
+                     policy=None if failed or not passed else passed[0])
+    return workflows
+
+
+def requirements_failed(report, all_features, workflows):
+    """Unmet gate requirements. An unrelated AI feature gap never decides a workflow."""
+    failed = []
+    if all_features and report.get("feature_support") != "full":
+        failed.append("Complete WordPress AI coverage by the Codex provider")
+    for name in workflows:
+        entry = report.get("workflows", {}).get(name, {})
+        if entry.get("result") == "passed":
+            continue
+        details = [policy + " " + value["result"] + (": " + ", ".join(value["missing"] + value["failures"])
+                                                     if value["missing"] or value["failures"] else "")
+                   for policy, value in entry.get("policies", {}).items()]
+        failed.append(f"Workflow {name}: " + ("; ".join(details) or "no evidence"))
+    return failed
+
+
+def workflow_names(value):
+    names = list(dict.fromkeys(name.strip() for name in value.split(",") if name.strip()))
+    if not names or any(name not in WORKFLOWS for name in names):
+        raise argparse.ArgumentTypeError("Use one or more of: " + ", ".join(WORKFLOWS))
+    return names
 
 
 def matrix(latest):
@@ -51,10 +160,10 @@ def bind(path, target, writable=False):
     return ["--mount", f"type=bind,source={path},target={target}" + ("" if writable else ",readonly")]
 
 
-def container(network="none"):
+def container(network="none", pids=180):
     return ["docker", "run", "--rm", "--pull", "never", "--network", network,
             "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
-            "--user", f"{os.getuid()}:{os.getgid()}", "--memory", "3g", "--pids-limit", "180",
+            "--user", f"{os.getuid()}:{os.getgid()}", "--memory", "3g", "--pids-limit", str(pids),
             "--tmpfs", "/tmp:rw,exec,nosuid,size=2g,mode=1777", "-e", "HOME=/tmp",
             "-e", "PYTHONDONTWRITEBYTECODE=1"]
 
@@ -68,7 +177,7 @@ class Run:
         self.images = {}
         self.report = {"suite": options.suite, "started": now(), "offline": options.offline,
                        "python": platform.python_version(), "status": "incomplete", "images": self.images,
-                       "steps": [], "packages": {}, "limitations": []}
+                       "steps": [], "packages": {}, "limitations": [], "workflows": {}}
         self.logs = self.out / "logs"
         self.logs.mkdir()
         self.flush()
@@ -96,6 +205,7 @@ class Run:
         if missing:
             entry["missing"] = missing
         self.report["steps"].append(entry)
+        records = []
         for line in text.splitlines():
             if line.startswith('{"php":'):
                 entry["runtime"] = json.loads(line)
@@ -113,6 +223,16 @@ class Run:
                 entry["bridge"] = bridge
             if line.startswith("LIMITATIONS: ") and line[13:] not in self.report["limitations"]:
                 self.report["limitations"].append(line[13:])
+            if line.startswith("WORKFLOW_RESULT "):
+                record = workflow_record(json.loads(line[16:]), name)
+                if record["source"] in ("browser", "live"):
+                    raise ValueError("Browser and live workflow evidence cannot come from a step log")
+                records.append(record)
+        # The bridge line closes the step's output, so check CLI claims afterwards.
+        for record in records:
+            if record["source"] == "cli" and record["runtime"] != entry.get("bridge", {}).get("cli"):
+                raise ValueError("CLI workflow evidence requires the verified bridge and its CLI")
+            self.report["workflows"].setdefault(record["workflow"], {"evidence": []})["evidence"].append(record)
         self.flush()
         if failures:
             print(f"FAILED {name} ({log})", flush=True)
@@ -236,18 +356,25 @@ class Run:
                 self.report["browser"] = "skipped: installed candidate checks failed"
                 return
             web = ["docker", "exec", "-w", "/tmp/wordpress", service]
+            # Seed the Workspace and image fixtures while WP-CLI still uses the installed URL.
             self.step("browser-setup", web + ["bash", "-ec", """
                 wp plugin deactivate plugin-check
+                wp --user=reviewer eval-file /source/scripts/qualification/browser-setup.php
                 wp option update show_avatars 0
                 wp option update home http://127.0.0.1:8090
                 wp option update siteurl http://127.0.0.1:8090
                 cp /source/scripts/qualification/browser.php wp-content/mu-plugins/
             """])
-            subprocess.run(["docker", "exec", "-d", "-w", "/tmp/wordpress", service,
-                            "php", "-S", "127.0.0.1:8090"], check=True)
+            # Ingress must admit the largest edit reference: 11,184,812 base64
+            # bytes inside a JSON ability call, under the 12 MiB edit bound.
+            # Workers let Stop and a second tab reach WordPress while a turn runs.
+            subprocess.run(["docker", "exec", "-d", "-w", "/tmp/wordpress", "-e", "PHP_CLI_SERVER_WORKERS=4", service,
+                            "php", "-d", "post_max_size=16M", "-d", "upload_max_filesize=16M",
+                            "-S", "127.0.0.1:8090"], check=True)
             folder = self.out / "output/playwright"
             folder.mkdir(parents=True)
-            ok = self.step("browser", container(network) + bind(folder, "/out", writable=True)
+            # Chromium threads count toward the PID limit, and the second tab needs its own renderer.
+            ok = self.step("browser", container(network, pids=400) + bind(folder, "/out", writable=True)
                            + bind(self.source / HARNESS, "/tests")
                            + [self.images["browser"], "bash", "/tests/browser.sh"], required=False)
             if ok:
@@ -259,7 +386,17 @@ class Run:
                 intercepted = subprocess.check_output(web + ["cat", "/tmp/intercepted.txt"], text=True).splitlines()
                 if len(intercepted) != 3 or sorted(intercepted) != sorted(result["ids"]):
                     raise ValueError("Browser request IDs do not match the intercepted calls")
-                self.report["browser"] = dict(result, intercepted=intercepted, flagged_webmcp=webmcp)
+                # Workspace, image and later text calls are recorded apart from the three text IDs.
+                logged = subprocess.run(web + ["cat", "/tmp/workflow-intercepted.txt"], capture_output=True, text=True)
+                calls = browser_workflow_calls(logged.stdout.splitlines() if logged.returncode == 0 else [],
+                                               result.pop("workflow_ids", None))
+                # Only the installed-browser result supplies browser workflow evidence.
+                for data in result.pop("workflows", []):
+                    record = workflow_record(data, "browser")
+                    if record["source"] != "browser":
+                        raise ValueError("The browser result can only report browser evidence")
+                    self.report["workflows"].setdefault(record["workflow"], {"evidence": []})["evidence"].append(record)
+                self.report["browser"] = dict(result, intercepted=intercepted, workflow_calls=calls, flagged_webmcp=webmcp)
                 if not result["web"]["native"]:
                     self.report["limitations"].append("Native WebMCP required a Chromium experimental flag.")
         finally:
@@ -373,7 +510,7 @@ class Run:
             if suite != "comparisons":
                 self.step("delivery-" + version, [*runner, "--delivery"], required=False,
                           env={**env, "PROBE_OUT": str(self.out / ("delivery-" + version))},
-                          markers=["Image delivery passed:"])
+                          markers=["Image delivery passed:", "Image edit observations recorded:"])
                 # Keep synthetic experimental inputs separate from the provider's generation policy.
                 self.step("interfaces-" + version, [*runner, "--interfaces"], required=False,
                           env={**env, "PROBE_OUT": str(self.out / ("interfaces-" + version))},
@@ -383,6 +520,12 @@ class Run:
             binary = activate(runtime_dir, version, self.temp / version, releases[version])
             self.report["codex"]["runtime"] = str(binary)
             print(f"CODEX_BIN={binary}", flush=True)
+
+    def identity(self):
+        """The frozen source and candidate ZIP every workflow result refers to."""
+        source = json.loads((self.out / "source.json").read_text())
+        return {"source_revision": source["revision"], "source_tree": source["tree"],
+                "zip_sha256": self.report["packages"].get("candidate", {}).get("sha256")}
 
     def execute(self, args):
         try:
@@ -395,8 +538,11 @@ class Run:
             if args.suite in ("release", "wordpress", "latest"):
                 self.wordpress(args.suite == "latest", args.published, args.browser)
             passed = all(step["status"] == "passed" for step in self.report["steps"])
-            if args.require_all_features and self.report.get("feature_support") != "full":
-                self.report["requirements_failed"] = ["Complete WordPress AI coverage by the Codex provider"]
+            if args.suite in ("release", "wordpress", "latest"):
+                summarize_workflows(self.report["workflows"], self.identity())
+            unmet = requirements_failed(self.report, args.require_all_features, args.require_workflows)
+            if unmet:
+                self.report["requirements_failed"] = unmet
                 passed = False
             self.report["status"] = "passed" if passed else "failed"
             return 0 if passed else 1
@@ -424,6 +570,9 @@ def main():
     parser.add_argument("--browser", action="store_true", help="Run Chromium against the candidate ZIP")
     parser.add_argument("--require-all-features", action="store_true",
                         help="Also fail when any tested AI modality or Workspace scope is unsupported")
+    parser.add_argument("--require-workflows", type=workflow_names, default=[], metavar="IDS",
+                        help="Fail unless each named workflow (" + ", ".join(WORKFLOWS) + ") has an installed-browser"
+                             " pass and real CLI contract evidence under one recorded policy")
     args = parser.parse_args()
     if sys.platform != "linux" or platform.machine() != "x86_64" or os.getuid() == 0:
         parser.error("Use an unprivileged Linux x86_64 account, including WSL, with Docker access")
@@ -431,7 +580,8 @@ def main():
     args.cache = args.cache.resolve()
     if args.out.is_relative_to(ROOT) or args.cache.is_relative_to(ROOT) or args.out.exists():
         parser.error("Use a new output directory and keep both paths outside the checkout")
-    if (args.published or args.browser or args.require_all_features) and args.suite in ("codex", "comparisons", "sdks"):
+    if ((args.published or args.browser or args.require_all_features or args.require_workflows)
+            and args.suite in ("codex", "comparisons", "sdks")):
         parser.error("WordPress options require a WordPress suite")
     if args.runtime_dir:
         if args.suite != "codex" or args.offline or args.runtime_dir.is_symlink():

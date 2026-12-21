@@ -203,6 +203,76 @@ $big = $writer::build_entry(
 
 $codex_assert( strlen( (string) $big['context']['input_preview'] ) <= 2000, 'truncate: input_preview capped at 2000 chars' );
 
+// --- build_private_entry(): content-free metadata only -------------------
+$private_success = $writer::build_private_entry(
+	array(
+		'status'         => 'success',
+		'request_kind'   => 'image',
+		'operation'      => 'codex:responses/image/edit',
+		'model'          => 'codex-image',
+		'duration_ms'    => 42,
+		'tokens_input'   => 11,
+		'tokens_output'  => 7,
+		'user_id'        => 9,
+		'request_id'     => '11111111-2222-4333-8444-555555555555',
+		'input_preview'  => 'PRIVATE-INPUT-MARKER',
+		'output_preview' => 'PRIVATE-OUTPUT-MARKER',
+		'error_message'  => 'PRIVATE-ERROR-MARKER',
+		'artifacts'      => array( 'savedPath' => '/private/path.png' ),
+		'revisedPrompt'  => 'PRIVATE-REVISED-MARKER',
+	)
+);
+$private_json = (string) json_encode( $private_success );
+$codex_assert( ( $private_success['status'] ?? null ) === 'success', 'private: status' );
+$codex_assert( ( $private_success['operation'] ?? null ) === 'codex:responses/image/edit', 'private: operation' );
+$codex_assert( ( $private_success['context']['request_kind'] ?? null ) === 'image', 'private: request kind' );
+$codex_assert( ( $private_success['context']['request_id'] ?? null ) === '11111111-2222-4333-8444-555555555555', 'private: request UUID' );
+$codex_assert( ( $private_success['user_id'] ?? null ) === 9 && ( $private_success['tokens_input'] ?? null ) === 11 && ( $private_success['tokens_output'] ?? null ) === 7, 'private: fixed metadata retained' );
+$codex_assert( false === strpos( $private_json, 'PRIVATE-' ) && false === strpos( $private_json, '/private/path.png' ), 'private: previews, paths, artifacts and revised prompts are discarded' );
+$codex_assert( ! isset( $private_success['context']['input_preview'] ) && ! isset( $private_success['context']['output_preview'] ), 'private: no preview keys are created' );
+
+$private_error = $writer::build_private_entry(
+	array(
+		'status'        => 'error',
+		'operation'     => 'codex:responses/workspace',
+		'model'         => 'gpt-5.5',
+		'user_id'       => 9,
+		'request_id'    => 'not-a-uuid',
+		'error_code'    => 'workspace_generation_failed',
+		'error_message' => 'PRIVATE-UPSTREAM-MARKER child stderr /private/file',
+	)
+);
+$private_error_json = (string) json_encode( $private_error );
+$codex_assert( ( $private_error['status'] ?? null ) === 'error', 'private error: status' );
+$codex_assert( 'The Codex Workspace request failed.' === ( $private_error['error_message'] ?? null ), 'private error: fixed safe message' );
+$codex_assert( 'workspace_generation_failed' === ( $private_error['context']['error_code'] ?? null ), 'private error: fixed code retained' );
+$codex_assert( 1 === preg_match( '/^[0-9a-f-]{36}$/', (string) ( $private_error['context']['request_id'] ?? '' ) ), 'private error: missing UUID is generated' );
+$codex_assert( false === strpos( $private_error_json, 'PRIVATE-' ) && false === strpos( $private_error_json, '/private/file' ), 'private error: raw exception text is discarded' );
+
+// --- build_private_entry(): image edit failure codes keep fixed messages ---
+$codex_edit_codes = array(
+	'invalid_reference'         => 'The Codex image reference was rejected.',
+	'request_too_large'         => 'The Codex request exceeded the allowed size.',
+	'session_revision_mismatch' => 'The Codex account binding changed.',
+	'response_too_large'        => 'The Codex runtime returned an oversized response.',
+	'image_edit_unavailable'    => 'Codex image editing is not available.',
+	'image_edit_failed'         => 'The Codex image edit request failed.',
+);
+foreach ( $codex_edit_codes as $codex_code => $codex_message ) {
+	$codex_edit_error = $writer::build_private_entry(
+		array(
+			'status'        => 'error',
+			'request_kind'  => 'image',
+			'operation'     => 'codex:responses/image/edit',
+			'error_code'    => $codex_code,
+			'error_message' => 'PRIVATE-EDIT-MARKER',
+		)
+	);
+	$codex_assert( $codex_code === ( $codex_edit_error['context']['error_code'] ?? null ), "private error: {$codex_code} is an allowlisted code" );
+	$codex_assert( $codex_message === ( $codex_edit_error['error_message'] ?? null ), "private error: {$codex_code} has a fixed message" );
+	$codex_assert( false === strpos( (string) json_encode( $codex_edit_error ), 'PRIVATE-' ), "private error: {$codex_code} discards raw text" );
+}
+
 // --- record(): writes through an injected sink --------------------------
 $captured = null;
 $sink     = static function ( array $payload ) use ( &$captured ): void {

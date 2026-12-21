@@ -235,6 +235,7 @@ final class UserConnectionPage {
 		}
 
 		$status         = SupportChecks::current_user_status();
+		$image_status   = is_array( $status['image'] ?? null ) ? $status['image'] : [];
 		$catalog        = is_array( $status['catalog'] ?? null ) ? $status['catalog'] : ModelCatalogState::get_effective_catalog();
 		$notice         = self::read_notice();
 		$reason         = (string) $status['reason'];
@@ -333,6 +334,15 @@ final class UserConnectionPage {
 									<dd><?php echo esc_html( (string) $status['connection']['account_email'] ); ?></dd>
 									<dt><?php esc_html_e( 'Plan type', 'scriptorium-ai-provider-for-codex' ); ?></dt>
 									<dd><?php echo esc_html( (string) $status['connection']['plan_type'] ); ?></dd>
+									<dt><?php esc_html_e( 'Image generation', 'scriptorium-ai-provider-for-codex' ); ?></dt>
+									<dd><?php echo ! empty( $image_status['generation'] ) ? esc_html__( 'Available', 'scriptorium-ai-provider-for-codex' ) : esc_html__( 'Not available', 'scriptorium-ai-provider-for-codex' ); ?></dd>
+									<dt><?php esc_html_e( 'Image editing', 'scriptorium-ai-provider-for-codex' ); ?></dt>
+									<dd>
+										<?php echo ! empty( $image_status['editing'] ) ? esc_html__( 'Available', 'scriptorium-ai-provider-for-codex' ) : esc_html__( 'Not available', 'scriptorium-ai-provider-for-codex' ); ?>
+										<?php if ( empty( $image_status['editing'] ) && '' !== (string) ( $image_status['editingMessage'] ?? '' ) ) : ?>
+											<br /><span class="description"><?php echo esc_html( (string) $image_status['editingMessage'] ); ?></span>
+										<?php endif; ?>
+									</dd>
 								<?php endif; ?>
 							</dl>
 							<div class="codex-provider-actions" data-codex-base-actions>

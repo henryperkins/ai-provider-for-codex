@@ -169,7 +169,7 @@ For device-code login, the sidecar keeps the subprocess alive in memory until th
 
 ## HTTP API
 
-The sidecar exposes health, diagnostics, login, snapshot, text/image generation and session-clear routes, plus the `ping` health alias.
+The sidecar exposes health, diagnostics, login, snapshot, text/image generation, Workspace, image-edit and session-clear routes, plus the `ping` health alias.
 
 ### `GET /healthz`
 
@@ -295,6 +295,7 @@ Returned data includes:
 - normalized account data
 - whether auth is stored
 - normalized capability booleans for image generation, namespace tools, and web search
+- `capabilities.workflows`, the versioned workflow qualification described below
 - a selected default model
 - the visible model list
 - rate limits
@@ -311,6 +312,13 @@ The plugin stores that result in its own WordPress tables so it can power:
 - connector readiness
 - available model selection
 - site-level catalog fallback behavior
+- Workspace and image-editing availability
+
+#### Workflow qualification
+
+`capabilities.workflows` carries `version` (2), `runtime` (`codex`), the installed `cli` release, an opaque `sessionRevision`, `validForSeconds` (7200), a `text` map and `imageEditing` with its `imageModel`. A model appears in `text` only if the account reports it and `QUALIFIED_WORKSPACE_MODELS` lists it for that exact release. On stock 0.179.0 only `gpt-5.5` is qualified. Each entry records `workspace`, `decisions` and `hardMaxOutputTokens`. `imageEditing` is true only when the account reports image generation, `QUALIFIED_IMAGE_EDIT_VERSIONS` lists the release and the reviewed decoder is installed. On 0.179.0, `hardMaxOutputTokens` and `imageEditing` are always false. Version 1 evidence expires on upgrade and requires an account refresh.
+
+The revision is `sr_` followed by 24 random URL-safe bytes. It is stored in the user's `.wp-session.json` beside a hash of the ChatGPT `userId` from `account/read` and the top-level `accountId` from `account/rateLimits/read`. If the optional workspace routing identity is present, it must agree with that account ID. Missing or conflicting identity and pending login withhold workflow evidence. Each snapshot reuses the revision while the binding matches and rotates it when the binding changes. Clearing the session cancels a pending login helper and removes the revision. Workspace and edit requests must present the current revision. WordPress treats the evidence as valid for the shorter of `validForSeconds` and the connection's expiry. The sidecar checks the actual executable's exact stable version on each capability read and private submission; prerelease and custom version suffixes are unqualified.
 
 ### `POST /v1/responses/text`
 
@@ -370,6 +378,50 @@ Behavior:
 11. Returns a normalized image response with `imageBase64`, `mimeType`, optional `revisedPrompt`, optional local `artifacts.savedPath`, and token usage when Codex emits it.
 
 Returned `artifacts.savedPath` is local diagnostic metadata from Codex. It is not a public URL and the PHP request-log bridge does not store it.
+
+### `POST /v1/responses/workspace`
+
+One WordPress AI Workspace model round. WordPress AI owns the conversation, the ability tools, proposals and approvals. The plugin sends the round's projected history as one text input.
+
+Request body from the plugin:
+
+- `contractVersion` (1), `wpUserId`, `requestId`, `sessionRevision`
+- `scope`: `general` or `site`
+- `outputPolicy`: `required` (with `maxOutputTokens`) or `model_default`
+- `timeoutMs`: at most 300,000
+- `model`, `input`, `systemInstruction`, optionally `reasoningEffort`
+- for Site rounds, `responseFormat` with the decision schema. General rounds cannot carry one.
+
+Behavior:
+
+1. Reads the body with the private reader: one exact `Content-Length`, no `Transfer-Encoding`, at most 8 MiB, strict JSON. Input text is limited to 1 MiB.
+2. Rejects with `409 auth_required` if `auth.json` is missing.
+3. Refuses with `409 workspace_unavailable` before any app-server starts when the model is not qualified for the installed release, or when `required` is requested and the release cannot enforce the output maximum.
+4. In a preflight session, reads the account, rate limits and model list. Refuses with `409 session_revision_mismatch` if the revision no longer matches, or `409 workspace_unavailable` if the account no longer reports the model.
+5. Starts a generation session with the same checked executable. For the qualified model on stock 0.179.0, `tool_mode` may be unset (the CLI omits that optional field in its serialized catalog) or `direct`. The sidecar explicitly sets `tool_mode: direct` for the Workspace generation process and refuses catalog entries selecting another mode. The generation process must see the same account/workspace binding as the preflight process. It creates an ephemeral thread with the generation policy, image generation disabled, the selected model and the system instruction as developer instructions, then requires the policy and model echo.
+6. Rechecks the CLI's exact version and starts one turn with the input. A Site `responseFormat` becomes `outputSchema`.
+7. Accepts only the item types `agentMessage`, `contextCompaction`, `plan`, `reasoning` and `userMessage`, and exactly one final agent message. Any other item, including a tool call, fails the round with `502 workspace_generation_failed`. On deadline expiry it attempts `turn/interrupt` and returns 504.
+8. Reads the account again and rechecks the revision.
+9. Returns at most 256 KiB of output. Site rounds must return a strict JSON decision object. Private sessions drain child stderr without retaining its content or sending it to the journal; HTTP errors expose only fixed messages and allowlisted error codes.
+
+Returned fields: `contractVersion`, `requestId`, `model`, `scope`, `outputPolicy`, `outputText`, `structuredOutput`, `finishReason`, `usage`, `account`, `authStored`, `rateLimits`, and `maxOutputTokens` under `required`.
+
+### `POST /v1/responses/image/edit`
+
+Edits one reference image. On every released CLI so far this route returns `409 image_edit_unavailable` after validating the request and before starting Codex, because `QUALIFIED_IMAGE_EDIT_VERSIONS` is empty. WordPress refuses even earlier, so it does not call this route.
+
+Request body: exactly `contractVersion` (1), `requestId`, `wpUserId`, `sessionRevision`, `prompt` (up to 64 KiB), optional `systemInstruction` and `reference` (`mimeType`, `dataBase64`, `sha256`). Any other field is rejected.
+
+When a release is qualified and the decoder is installed, the sidecar:
+
+1. Validates the reference (PNG, JPEG or WebP, at most 8 MiB, 4096 px per side and 12 million pixels) and checks its hash.
+2. Normalizes it to PNG in a bounded worker with CPU, memory and time limits, at most two at a time.
+3. Requires image generation in `modelProvider/capabilities/read` and a matching revision.
+4. Starts an ephemeral image thread and one turn carrying the normalized image, the edit prompt and an `imageEdit` request with a fresh operation ID and the normalized hash. Both this turn field and the `imageEdit/receipt` notification are a provisional shape for the [upstream contract](../docs/upstream-contracts-2026-12-20.md#2-codex-an-edit-only-image-operation-bound-to-its-input). No released CLI implements them.
+5. Accepts the result only when one receipt binds `operation=edit`, the thread, turn, operation ID and normalized hash to exactly one completed image.
+6. Rechecks the revision, removes the turn's generated files after the app-server exits, and returns `imageBase64`, `mimeType`, `operation`, `sourceSha256`, `usage` and account data, capped at 12 MiB.
+
+Failures return `image_edit_unavailable`, `invalid_reference`, `request_too_large`, `session_revision_mismatch` or `image_edit_failed`. The sidecar never falls back to a new generation.
 
 ### How JSON schema output is passed through
 

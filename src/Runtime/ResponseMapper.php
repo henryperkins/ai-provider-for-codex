@@ -11,6 +11,7 @@ namespace AIProviderForCodex\Runtime;
 
 use AIProviderForCodex\Auth\ConnectionRepository;
 use AIProviderForCodex\Auth\ConnectionSnapshotRepository;
+use AIProviderForCodex\Models\ImageReference;
 use RuntimeException;
 use WordPress\AiClient\Files\DTO\File;
 use WordPress\AiClient\Messages\DTO\MessagePart;
@@ -42,6 +43,10 @@ final class ResponseMapper {
 	public static function store_connection_snapshot( int $wp_user_id, string $connection_id, array $payload ): void {
 		$payload['connectionId'] = $connection_id;
 		$payload['status']       = sanitize_text_field( (string) ( $payload['status'] ?? 'linked' ) );
+		// An authoritative snapshot replaces capabilities wholesale. Legacy
+		// partial updates must not preserve old workflow claims when a fresh
+		// runtime snapshot omits the workflows object.
+		$payload['capabilities'] = is_array( $payload['capabilities'] ?? null ) ? $payload['capabilities'] : array();
 
 		ConnectionRepository::upsert( $wp_user_id, $payload );
 		ConnectionSnapshotRepository::upsert( $connection_id, $payload, 'ready' );
@@ -125,11 +130,7 @@ final class ResponseMapper {
 			throw self::runtime_exception( esc_html__( 'The local Codex runtime returned an unsupported image MIME type.', 'scriptorium-ai-provider-for-codex' ) );
 		}
 
-		$usage_input      = (int) ( $payload['usage']['inputTokens'] ?? 0 );
-		$usage_completion = (int) ( $payload['usage']['outputTokens'] ?? 0 );
-		$usage_reasoning  = isset( $payload['usage']['reasoningOutputTokens'] ) ? (int) $payload['usage']['reasoningOutputTokens'] : null;
-		$total_tokens     = $usage_input + $usage_completion;
-		$additional_data  = [
+		$additional_data = [
 			'account'    => $payload['account'] ?? [],
 			'rateLimits' => $payload['rateLimits'] ?? [],
 		];
@@ -146,19 +147,113 @@ final class ResponseMapper {
 			$additional_data['runtimeModel'] = (string) $payload['runtimeModel'];
 		}
 
-		return new GenerativeAiResult(
+		return self::image_result(
 			(string) ( $payload['requestId'] ?? wp_generate_uuid4() ),
+			new File( $image_base64, $mime_type ),
+			self::finish_reason( $payload['finishReason'] ?? 'stop' ),
+			is_array( $payload['usage'] ?? null ) ? $payload['usage'] : [],
+			$provider_metadata,
+			$model_metadata,
+			$additional_data
+		);
+	}
+
+	/**
+	 * Creates a GenerativeAiResult from a verified image edit response.
+	 *
+	 * The response must answer this exact request: contract version 1, the
+	 * edit operation, the generated request ID, the SHA-256 of the submitted
+	 * reference, one PNG image, the requested model and a normal finish. The
+	 * image must be canonical base64 of one bounded, fully decodable PNG.
+	 * Only allowlisted fields reach the result: account, rate limits, local
+	 * artifacts, saved paths and revised prompts stay private.
+	 *
+	 * @param array<string,mixed>                       $payload Runtime payload.
+	 * @param array{requestId:string,sourceSha256:string} $expected Request identity.
+	 * @param ProviderMetadata                          $provider_metadata Provider metadata.
+	 * @param ModelMetadata                             $model_metadata Model metadata.
+	 * @return GenerativeAiResult
+	 * @throws RuntimeException When the response does not match the request.
+	 * @throws \InvalidArgumentException When the image is not one valid PNG.
+	 */
+	public static function to_edit_result(
+		array $payload,
+		array $expected,
+		ProviderMetadata $provider_metadata,
+		ModelMetadata $model_metadata
+	): GenerativeAiResult {
+		$request_id = $expected['requestId'];
+		$source     = $expected['sourceSha256'];
+
+		if (
+			1 !== ( $payload['contractVersion'] ?? null )
+			|| 'edit' !== ( $payload['operation'] ?? null )
+			|| '' === $request_id
+			|| ! is_string( $payload['requestId'] ?? null )
+			|| ! hash_equals( $request_id, $payload['requestId'] )
+			|| 1 !== preg_match( '/^[0-9a-f]{64}$/', $source )
+			|| ! is_string( $payload['sourceSha256'] ?? null )
+			|| ! hash_equals( $source, $payload['sourceSha256'] )
+			|| 'image/png' !== ( $payload['mimeType'] ?? null )
+			|| 1 !== ( $payload['imageCount'] ?? null )
+			|| $model_metadata->getId() !== ( $payload['model'] ?? null )
+			|| 'stop' !== ( $payload['finishReason'] ?? null )
+		) {
+			throw self::runtime_exception( esc_html__( 'The Codex image edit response did not match the request.', 'scriptorium-ai-provider-for-codex' ) );
+		}
+
+		$image_base64 = $payload['imageBase64'] ?? null;
+		ImageReference::validate_output_png( $image_base64 );
+
+		return self::image_result(
+			$request_id,
+			new File( 'data:image/png;base64,' . (string) $image_base64 ),
+			FinishReasonEnum::stop(),
+			is_array( $payload['usage'] ?? null ) ? $payload['usage'] : [],
+			$provider_metadata,
+			$model_metadata,
+			[ 'operation' => 'edit' ]
+		);
+	}
+
+	/**
+	 * Builds a one-image result.
+	 *
+	 * @param string              $request_id Request ID.
+	 * @param File                $file Image file.
+	 * @param FinishReasonEnum    $finish_reason Finish reason.
+	 * @param array<string,mixed> $usage Runtime token usage.
+	 * @param ProviderMetadata    $provider_metadata Provider metadata.
+	 * @param ModelMetadata       $model_metadata Model metadata.
+	 * @param array<string,mixed> $additional_data Result additional data.
+	 * @return GenerativeAiResult
+	 */
+	private static function image_result(
+		string $request_id,
+		File $file,
+		FinishReasonEnum $finish_reason,
+		array $usage,
+		ProviderMetadata $provider_metadata,
+		ModelMetadata $model_metadata,
+		array $additional_data
+	): GenerativeAiResult {
+		$usage_input      = (int) ( $usage['inputTokens'] ?? 0 );
+		$usage_completion = (int) ( $usage['outputTokens'] ?? 0 );
+		$usage_reasoning  = isset( $usage['reasoningOutputTokens'] ) ? (int) $usage['reasoningOutputTokens'] : null;
+
+		return new GenerativeAiResult(
+			$request_id,
 			[
 				new Candidate(
 					new ModelMessage(
 						[
-							new MessagePart( new File( $image_base64, $mime_type ) ),
+							new MessagePart( $file ),
 						]
 					),
-					self::finish_reason( $payload['finishReason'] ?? 'stop' )
+					$finish_reason
 				),
 			],
-			new TokenUsage( $usage_input, $usage_completion, $total_tokens, $usage_reasoning ),
+			new TokenUsage( $usage_input, $usage_completion, $usage_input + $usage_completion, $usage_reasoning ),
 			$provider_metadata,
 			$model_metadata,
 			$additional_data

@@ -7,8 +7,12 @@
 use AIProviderForCodex\Auth\ConnectionRepository;
 use AIProviderForCodex\Auth\ConnectionService;
 use AIProviderForCodex\Auth\ConnectionSnapshotRepository;
+use AIProviderForCodex\Provider\ModelCatalogState;
+use AIProviderForCodex\Provider\WorkflowCapabilities;
 use AIProviderForCodex\Runtime\HealthMonitor;
+use AIProviderForCodex\Runtime\Settings;
 use WordPress\AI\Connector_Approval\Approvals_Store;
+use WordPress\AI\Experiments\AI_Workspace\Conversation_Store;
 use WordPress\AiClient\AiClient;
 use WordPress\AiClient\Messages\DTO\MessagePart;
 use WordPress\AiClient\Messages\DTO\UserMessage;
@@ -107,6 +111,128 @@ if ( 'bridge' === $args[0] ) {
 	}
 	file_put_contents( '/tmp/bridge-ids', wp_json_encode( $ids ) );
 	file_put_contents( '/tmp/bridge-digest', hash( 'sha256', wp_json_encode( $stored ) ) );
+	return;
+}
+if ( 'bridge-workflows' === $args[0] ) {
+	// Workspace and edit turns through the installed plugin, the real sidecar and
+	// the real CLI. bridge.py scripts the model service and checks each request.
+	// Later workflow groups share this site, so leave every setting as found.
+	$absent = '__codex_absent__';
+	$saved  = [];
+	foreach ( [ Settings::OPTION_WORKSPACE_ENABLED, Settings::OPTION_WORKSPACE_OUTPUT_POLICY ] as $name ) {
+		$saved[ $name ] = get_option( $name, $absent );
+	}
+	$preference    = (string) get_user_meta( $actor, 'codex_provider_preferred_model', true );
+	$conversations = [];
+	try {
+		update_option( Settings::OPTION_WORKSPACE_ENABLED, '1' );
+		update_option( Settings::OPTION_WORKSPACE_OUTPUT_POLICY, Settings::WORKSPACE_OUTPUT_POLICY_MODEL_DEFAULT );
+		$store->set_approval( $ai, 'codex', true );
+		( new ConnectionService() )->refresh_snapshot( $actor );
+		ModelCatalogState::update_user_preferred_model( $actor, $model );
+		$capabilities = WorkflowCapabilities::for_user( $actor );
+		$check( true === $capabilities['valid'] && 'codex' === $capabilities['runtime'] && true === ( $capabilities['text'][ $model ]['workspace'] ?? null )
+			&& true === ( $capabilities['text'][ $model ]['decisions'] ?? null ) && [ $model ] === array_keys( $capabilities['text'] ) && false === $capabilities['imageEditing'],
+			'The real sidecar qualifies only the direct Workspace bridge model and withholds image editing.' );
+		$turn = static function ( array $params ) use ( $rows, &$conversations ): array {
+			$before  = count( $rows() );
+			$request = new WP_REST_Request( 'POST', '/ai/v1/workspace/messages' );
+			foreach ( $params as $key => $value ) {
+				$request->set_param( $key, $value );
+			}
+			$reply = rest_do_request( $request );
+			$data  = (array) $reply->get_data();
+			if ( ! empty( $data['conversation_id'] ) ) {
+				$conversations[] = (string) $data['conversation_id'];
+			}
+			$logged = [];
+			foreach ( array_slice( $rows(), $before ) as $row ) {
+				$context  = json_decode( (string) $row['context'], true );
+				$logged[] = [
+					'request_id' => (string) ( $context['request_id'] ?? '' ),
+					'operation'  => (string) $row['operation'],
+					'status'     => (string) $row['status'],
+					'model'      => (string) $row['model'],
+					'user_id'    => (int) $row['user_id'],
+				];
+			}
+			// A short, content-free summary for failure messages.
+			$summary = wp_json_encode( [
+				'status'  => $reply->get_status(),
+				'code'    => $data['code'] ?? null,
+				'state'   => $data['status'] ?? null,
+				'reason'  => $data['reason'] ?? null,
+				'rounds'  => $data['rounds'] ?? null,
+				'called'  => array_column( (array) ( $data['tool_calls'] ?? [] ), 'ability' ),
+				'text'    => is_string( $data['text'] ?? null ) ? substr( $data['text'], 0, 80 ) : null,
+				'logged'  => count( $logged ),
+			] );
+			return [ 'status' => $reply->get_status(), 'data' => $data, 'logged' => $logged, 'summary' => $summary ];
+		};
+		$code_mode_model = 'gpt-6-astra';
+		$catalog = ModelCatalogState::get_user_snapshot_catalog( $actor );
+		$check( in_array( $code_mode_model, $catalog['text_model_ids'], true ), 'The real account fixture also reports a Code Mode text model.' );
+		ModelCatalogState::update_user_preferred_model( $actor, $code_mode_model );
+		foreach ( [ 'general', 'site' ] as $scope ) {
+			$blocked = $turn( [ 'scope' => $scope, 'message' => 'Code Mode refusal', 'new_conversation_id' => wp_generate_uuid4() ] );
+			$check( 400 === $blocked['status'] && 'workspace_model_unavailable' === ( $blocked['data']['code'] ?? null ) && [] === $blocked['logged'], "The account-listed Code Mode model cannot serve $scope Workspace. " . $blocked['summary'] );
+		}
+		ModelCatalogState::update_user_preferred_model( $actor, $model );
+		$general_id = wp_generate_uuid4();
+		$general    = [
+			$turn( [ 'scope' => 'general', 'message' => 'Bridge first question', 'new_conversation_id' => $general_id ] ),
+			$turn( [ 'scope' => 'general', 'message' => 'Bridge follow-up', 'conversation_id' => $general_id ] ),
+		];
+		foreach ( $general as $index => $reply ) {
+			$check( 200 === $reply['status'] && 'complete' === ( $reply['data']['status'] ?? null ) && 1 === ( $reply['data']['rounds'] ?? null )
+				&& [] === ( $reply['data']['tool_calls'] ?? null ) && 'BRIDGE_GENERAL_OK' === ( $reply['data']['text'] ?? null )
+				&& $general_id === ( $reply['data']['conversation_id'] ?? null ) && 1 === count( $reply['logged'] ),
+				'General turn ' . ( $index + 1 ) . ' completed in one round with zero tools through the real sidecar and CLI. ' . $reply['summary'] );
+		}
+		$site = $turn( [ 'scope' => 'site', 'message' => 'What is this site called?', 'new_conversation_id' => wp_generate_uuid4() ] );
+		$check( 200 === $site['status'] && 'complete' === ( $site['data']['status'] ?? null ) && 2 === ( $site['data']['rounds'] ?? null )
+			&& 1 === count( $site['data']['tool_calls'] ?? [] ) && 'ai/get-site-info' === ( $site['data']['tool_calls'][0]['ability'] ?? null )
+			&& 'BRIDGE_SITE_OK' === ( $site['data']['text'] ?? null ) && 2 === count( $site['logged'] ),
+			'Site turn read the site through one typed call and answered through the real sidecar and CLI. ' . $site['summary'] );
+
+		// Strict mode: the real runtime reports no enforced output maximum.
+		update_option( Settings::OPTION_WORKSPACE_OUTPUT_POLICY, Settings::WORKSPACE_OUTPUT_POLICY_REQUIRED );
+		$strict = [];
+		foreach ( [ 'general', 'site' ] as $scope ) {
+			$refused          = $turn( [ 'scope' => $scope, 'message' => 'Strict question', 'new_conversation_id' => wp_generate_uuid4() ] );
+			$strict[ $scope ] = [ 'status' => $refused['status'], 'code' => (string) ( $refused['data']['code'] ?? '' ), 'logged' => count( $refused['logged'] ) ];
+			$check( 400 === $refused['status'] && 'workspace_output_policy_unavailable' === $strict[ $scope ]['code'] && 0 === $strict[ $scope ]['logged'],
+				"Strict $scope Workspace is refused on the real runtime without a generation. " . $refused['summary'] );
+		}
+
+		// Editing stays withheld: a reference is refused before any request.
+		$before = count( $rows() );
+		$edit   = wp_get_ability( 'ai/image-generation' )->execute( [ 'prompt' => 'Add a tree', 'reference' => 'data:image/png;base64,' . $png ] );
+		$check( is_wp_error( $edit ) && 'unsupported_model' === $edit->get_error_code() && count( $rows() ) === $before,
+			'A reference edit is refused on the real runtime without a request or log.' );
+		file_put_contents( '/tmp/bridge-workflows.json', wp_json_encode( [
+			'model'   => $model,
+			'cli'     => $capabilities['cli'],
+			'general' => array_map( static function ( array $reply ): array {
+				return [ 'rounds' => $reply['data']['rounds'], 'logged' => $reply['logged'] ];
+			}, $general ),
+			'site'    => [ 'rounds' => $site['data']['rounds'], 'tool_calls' => count( $site['data']['tool_calls'] ), 'logged' => $site['logged'] ],
+			'strict'  => $strict,
+			'edit'    => $edit->get_error_code(),
+		] ) );
+	} finally {
+		$store->set_approval( $ai, 'codex', false );
+		foreach ( $saved as $name => $value ) {
+			$absent === $value ? delete_option( $name ) : update_option( $name, $value );
+		}
+		ModelCatalogState::update_user_preferred_model( $actor, $preference );
+		foreach ( array_unique( $conversations ) as $conversation ) {
+			$post = get_page_by_path( $conversation, OBJECT, Conversation_Store::POST_TYPE );
+			if ( $post instanceof WP_Post ) {
+				wp_delete_post( $post->ID, true );
+			}
+		}
+	}
 	return;
 }
 $check( ! in_array( $actor, array_map( 'intval', array_column( $baseline, 'user_id' ) ), true ) && 1 < $actor,

@@ -23,11 +23,27 @@ final class SupportChecks {
 	/**
 	 * Returns current user readiness details.
 	 *
+	 * The `image` entry reports generation and refinement separately, from
+	 * stored state only.
+	 *
 	 * @param int|null $wp_user_id Optional user ID.
 	 * @return array<string,mixed>
 	 */
 	public static function current_user_status( ?int $wp_user_id = null ): array {
-		$wp_user_id = $wp_user_id ?? get_current_user_id();
+		$wp_user_id      = $wp_user_id ?? get_current_user_id();
+		$status          = self::readiness( $wp_user_id );
+		$status['image'] = ImageEditing::status_for_user( $wp_user_id );
+
+		return $status;
+	}
+
+	/**
+	 * Returns runtime, login and connection readiness for a user.
+	 *
+	 * @param int $wp_user_id User ID.
+	 * @return array<string,mixed>
+	 */
+	private static function readiness( int $wp_user_id ): array {
 		$catalog    = ModelCatalogState::get_effective_catalog( $wp_user_id );
 		$pending    = $wp_user_id > 0 ? PendingConnectionRepository::get_for_user( $wp_user_id ) : null;
 		$connection = $wp_user_id > 0 ? ConnectionRepository::get_for_user( $wp_user_id ) : null;

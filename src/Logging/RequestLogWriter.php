@@ -155,6 +155,85 @@ final class RequestLogWriter {
 	}
 
 	/**
+	 * Builds a content-free request-log payload for private model calls.
+	 *
+	 * Only fixed metadata is accepted: operation, kind, user, model, duration,
+	 * usage, status, a generated request UUID and a fixed error code. Prompt,
+	 * response, tool, image, path and raw error text are never accepted.
+	 *
+	 * @param array{
+	 *     status: string,
+	 *     request_kind?: string,
+	 *     operation?: string,
+	 *     model?: string,
+	 *     duration_ms?: int,
+	 *     tokens_input?: int,
+	 *     tokens_output?: int,
+	 *     user_id?: int,
+	 *     request_id?: string,
+	 *     error_code?: string
+	 * } $metadata Private call metadata.
+	 * @return array<string,mixed>
+	 */
+	public static function build_private_entry( array $metadata ): array {
+		$status       = 'success' === $metadata['status'] ? 'success' : 'error';
+		$request_kind = isset( $metadata['request_kind'] ) && '' !== (string) $metadata['request_kind']
+			? strtolower( (string) preg_replace( '/[^a-z0-9_\-]/i', '', (string) $metadata['request_kind'] ) )
+			: self::REQUEST_KIND;
+		$operation    = isset( $metadata['operation'] ) && '' !== (string) $metadata['operation']
+			? (string) $metadata['operation']
+			: self::OPERATION;
+		$request_id   = isset( $metadata['request_id'] ) && self::is_uuid( (string) $metadata['request_id'] )
+			? (string) $metadata['request_id']
+			: self::generate_uuid();
+		$context      = array(
+			'surface'      => 'wordpress-ai-client',
+			'request_kind' => '' !== $request_kind ? $request_kind : self::REQUEST_KIND,
+			'request_id'   => $request_id,
+			'sensitive'    => true,
+		);
+
+		$entry = array(
+			'type'      => self::TYPE,
+			'operation' => $operation,
+			'provider'  => self::PROVIDER,
+			'status'    => $status,
+			'context'   => $context,
+		);
+
+		if ( isset( $metadata['model'] ) && '' !== (string) $metadata['model'] ) {
+			$entry['model'] = (string) $metadata['model'];
+		}
+
+		if ( isset( $metadata['duration_ms'] ) ) {
+			$entry['duration_ms'] = max( 0, (int) $metadata['duration_ms'] );
+		}
+
+		$tokens_input = (int) ( $metadata['tokens_input'] ?? 0 );
+		if ( $tokens_input > 0 ) {
+			$entry['tokens_input'] = $tokens_input;
+		}
+
+		$tokens_output = (int) ( $metadata['tokens_output'] ?? 0 );
+		if ( $tokens_output > 0 ) {
+			$entry['tokens_output'] = $tokens_output;
+		}
+
+		$user_id = (int) ( $metadata['user_id'] ?? 0 );
+		if ( $user_id > 0 ) {
+			$entry['user_id'] = $user_id;
+		}
+
+		if ( 'error' === $status ) {
+			$error_code               = self::safe_error_code( (string) ( $metadata['error_code'] ?? '' ) );
+			$entry['error_message']   = self::safe_error_message( $error_code );
+			$entry['context']['error_code'] = $error_code;
+		}
+
+		return $entry;
+	}
+
+	/**
 	 * Records a log entry on a best-effort basis.
 	 *
 	 * Never throws and never disturbs generation: any failure to write is
@@ -263,6 +342,96 @@ final class RequestLogWriter {
 
 			return $manager->log( $entry );
 		};
+	}
+
+	/**
+	 * Returns a fixed, content-free error message for a private log entry.
+	 *
+	 * @param string $error_code Safe error code.
+	 * @return string
+	 */
+	private static function safe_error_message( string $error_code ): string {
+		switch ( $error_code ) {
+			case 'auth_required':
+				return 'Codex authentication is required.';
+			case 'request_timeout':
+				return 'The Codex request timed out.';
+			case 'invalid_request':
+				return 'The Codex request was rejected.';
+			case 'image_edit_unavailable':
+				return 'Codex image editing is not available.';
+			case 'workspace_unavailable':
+				return 'Codex Workspace is not available.';
+			case 'image_edit_failed':
+				return 'The Codex image edit request failed.';
+			case 'workspace_generation_failed':
+				return 'The Codex Workspace request failed.';
+			case 'invalid_reference':
+				return 'The Codex image reference was rejected.';
+			case 'request_too_large':
+				return 'The Codex request exceeded the allowed size.';
+			case 'session_revision_mismatch':
+				return 'The Codex account binding changed.';
+			case 'response_too_large':
+				return 'The Codex runtime returned an oversized response.';
+			default:
+				return 'The Codex request failed.';
+		}
+	}
+
+	/**
+	 * Normalizes a private error code to a fixed allowlisted value.
+	 *
+	 * @param string $error_code Raw code.
+	 * @return string
+	 */
+	private static function safe_error_code( string $error_code ): string {
+		$allowed = array(
+			'auth_required',
+			'request_timeout',
+			'invalid_request',
+			'image_edit_unavailable',
+			'workspace_unavailable',
+			'image_edit_failed',
+			'workspace_generation_failed',
+			'connector_not_approved',
+			'runtime_unavailable',
+			'invalid_reference',
+			'request_too_large',
+			'session_revision_mismatch',
+			'response_too_large',
+		);
+		$normalized = strtolower( (string) preg_replace( '/[^a-z0-9_\-]/i', '', $error_code ) );
+
+		return in_array( $normalized, $allowed, true ) ? $normalized : 'request_failed';
+	}
+
+	/**
+	 * Checks a UUID-shaped request identifier.
+	 *
+	 * @param string $value Candidate ID.
+	 * @return bool
+	 */
+	private static function is_uuid( string $value ): bool {
+		return 1 === preg_match( '/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i', $value );
+	}
+
+	/**
+	 * Generates a request UUID without requiring WordPress in standalone tests.
+	 *
+	 * @return string
+	 */
+	private static function generate_uuid(): string {
+		if ( function_exists( 'wp_generate_uuid4' ) ) {
+			return (string) wp_generate_uuid4();
+		}
+
+		$bytes    = random_bytes( 16 );
+		$bytes[6] = chr( ( ord( $bytes[6] ) & 0x0f ) | 0x40 );
+		$bytes[8] = chr( ( ord( $bytes[8] ) & 0x3f ) | 0x80 );
+		$hex      = bin2hex( $bytes );
+
+		return substr( $hex, 0, 8 ) . '-' . substr( $hex, 8, 4 ) . '-' . substr( $hex, 12, 4 ) . '-' . substr( $hex, 16, 4 ) . '-' . substr( $hex, 20, 12 );
 	}
 
 	/**

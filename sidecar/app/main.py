@@ -1,25 +1,30 @@
 from __future__ import annotations
 
 import collections
+import hashlib
 import hmac
 import io
 import json
 import os
 import platform
 import re
+import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Literal
 from urllib.parse import parse_qs, urlparse
+
+import image_edit
 
 CODEX_BIN = os.environ.get("CODEX_BIN", "/usr/local/bin/codex")
 STORAGE_ROOT = Path(os.environ.get("CODEX_WP_STORAGE_ROOT", "/var/lib/codex-wp"))
@@ -44,6 +49,57 @@ CHILD_STDERR_LINE_LIMIT = 240
 # compatibility smoke test and the offline tool-surface probe. Diagnostics warn
 # when another release is installed. Change it only after re-qualifying.
 QUALIFIED_CODEX_VERSION = "0.179.0"
+WORKFLOW_CAPABILITIES_VERSION = 2
+WORKFLOW_VALID_FOR_SECONDS = 7200
+# Models that completed both Workspace scope contracts with an explicitly empty
+# native tool list in the offline bridge. The broader observational probe also
+# covers Code Mode models, which must not acquire Workspace capabilities.
+QUALIFIED_WORKSPACE_MODELS: dict[str, frozenset[str]] = {
+    "0.179.0": frozenset({"gpt-5.5"}),
+}
+# Models for which the installed app-server can carry an enforced output
+# maximum through the submitted turn. Stock 0.179.0 has no such contract.
+QUALIFIED_HARD_MAX_OUTPUT_MODELS: dict[str, frozenset[str]] = {}
+# CLI releases with a verified edit-only operation receipt contract. Stock
+# 0.179.0 has no such contract, so image editing stays withheld.
+QUALIFIED_IMAGE_EDIT_VERSIONS: frozenset[str] = frozenset()
+IMAGE_EDIT_CONTRACT_VERSION = image_edit.IMAGE_EDIT_CONTRACT_VERSION
+# Notifications that are evidence for, or against, a verified edit. An
+# ``error`` notification is kept so that verification fails closed.
+IMAGE_EDIT_EVIDENCE_METHODS = frozenset({"imageEdit/receipt", "item/completed", "turn/completed", "error"})
+WORKSPACE_CONTRACT_VERSION = 1
+WORKSPACE_SCOPES = frozenset({"site", "general"})
+WORKSPACE_OUTPUT_POLICIES = frozenset({"required", "model_default"})
+WORKSPACE_MAX_OUTPUT_TOKENS = 1_000_000
+WORKSPACE_MAX_TIMEOUT_MS = 300000
+WORKSPACE_MAX_INPUT_BYTES = 1048576
+WORKSPACE_MAX_OUTPUT_BYTES = 262144
+# The HTTP body bound: 1 MiB of projected UTF-8 can grow up to six-fold when
+# PHP escapes non-ASCII text as \uXXXX, plus the schema and envelope.
+WORKSPACE_MAX_REQUEST_BYTES = 8 * 1024 * 1024
+WORKSPACE_ALLOWED_ITEM_TYPES = frozenset({
+    "agentMessage",
+    "contextCompaction",
+    "plan",
+    "reasoning",
+    "userMessage",
+})
+SESSION_RECORD_FILE = ".wp-session.json"
+# Codex saves every image turn under CODEX_HOME/generated_images/<thread id>/
+# and reports that file as savedPath; no 0.179.0 setting turns this off. An
+# edit is returned inline only, so its per-request directory is removed once
+# the app-server has exited. The bound keeps cleanup cheap and predictable.
+GENERATED_IMAGES_DIR = "generated_images"
+IMAGE_ARTIFACT_CLEANUP_LIMIT = 32
+THREAD_ARTIFACT_COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
+# Descriptor-relative, no-follow cleanup where the platform supports it; the
+# lstat-checked path fallback covers the rest.
+ARTIFACT_CLEANUP_USES_DIR_FD = (
+    hasattr(os, "O_DIRECTORY")
+    and hasattr(os, "O_NOFOLLOW")
+    and {os.open, os.stat, os.unlink, os.rmdir} <= os.supports_dir_fd
+    and os.scandir in os.supports_fd
+)
 INITIALIZE_CAPABILITY_OPTOUTS = [
     "codex/event/agent_message_content_delta",
     "codex/event/reasoning_content_delta",
@@ -106,7 +162,9 @@ class HttpError(RuntimeError):
         self.data = data
 
 
-def write_generation_catalog(home: Path, path: Path, *, binary: str, bundled: bool, timeout: float) -> frozenset[str]:
+def write_generation_catalog(
+    home: Path, path: Path, *, binary: str, bundled: bool, timeout: float, workspace_model: str | None = None
+) -> frozenset[str]:
     """Retain the user's model metadata without model-selected tool opt-ins."""
     # The CLI, using this user's scoped environment, owns account routing and
     # refresh. Diagnostics must never ask for an account's live catalog.
@@ -129,6 +187,16 @@ def write_generation_catalog(home: Path, path: Path, *, binary: str, bundled: bo
             if not slug or slug != model["slug"] or slug in slugs:
                 raise ValueError("invalid model")
             slugs.add(slug)
+            if slug == workspace_model:
+                # Stock 0.179.0 serializes the optional ToolMode as an absent
+                # field when unset. Force the qualified model into the explicit
+                # Direct variant, and refuse a catalog which requests Code Mode.
+                if model.get("tool_mode") not in (None, "direct"):
+                    raise HttpError(
+                        "workspace_unavailable", "The selected model has no verified direct Workspace tool surface.",
+                        HTTPStatus.CONFLICT,
+                    )
+                model["tool_mode"] = "direct"
             # Codex 0.179.0 selects these from ModelInfo. The legacy
             # stable_environment_tools and tool_search switches are no-ops.
             model["apply_patch_tool_type"] = None
@@ -136,6 +204,11 @@ def write_generation_catalog(home: Path, path: Path, *, binary: str, bundled: bo
             # A model can opt into messaging and new tools even with the
             # corresponding global feature off. This service has no UI for them.
             model["experimental_supported_tools"] = []
+        if workspace_model is not None and workspace_model not in slugs:
+            raise HttpError(
+                "workspace_unavailable", "The selected Workspace model is absent from the restricted catalog.",
+                HTTPStatus.CONFLICT,
+            )
         with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as stream:
             json.dump(catalog, stream, allow_nan=False)
         return frozenset(slugs)
@@ -149,9 +222,15 @@ def write_generation_catalog(home: Path, path: Path, *, binary: str, bundled: bo
 
 
 class JsonRpcSession:
-    def __init__(self, codex_home: Path, *, catalog: Literal["generation", "diagnostic"] | None = None) -> None:
+    def __init__(
+        self, codex_home: Path, *, catalog: Literal["generation", "diagnostic"] | None = None,
+        private: bool = False, binary: str | None = None, workspace_model: str | None = None,
+    ) -> None:
         self._codex_home = codex_home
         self._catalog = catalog
+        self._private = private
+        self._binary = binary
+        self._workspace_model = workspace_model
         self._catalog_models: frozenset[str] = frozenset()
         self._catalog_dir: tempfile.TemporaryDirectory[str] | None = None
         self._proc: subprocess.Popen[str] | None = None
@@ -174,6 +253,8 @@ class JsonRpcSession:
         ensure_codex_home(self._codex_home)
 
         command = codex_app_server_command()
+        if self._binary is not None:
+            command[0] = self._binary
         catalog_path = None
         timeout = initialize_timeout or REQUEST_TIMEOUT
         deadline = time.monotonic() + timeout
@@ -189,6 +270,7 @@ class JsonRpcSession:
             self._catalog_models = write_generation_catalog(
                 self._codex_home, catalog_path, binary=command[0],
                 bundled=self._catalog == "diagnostic", timeout=timeout,
+                workspace_model=self._workspace_model,
             )
             command.extend(["--config", "model_catalog_json=" + json.dumps(str(catalog_path), ensure_ascii=False)])
 
@@ -319,9 +401,9 @@ class JsonRpcSession:
         error = response.get("error")
         if isinstance(error, dict):
             raise JsonRpcError(
-                str(error.get("message") or f"{method} failed."),
+                "The private Codex app-server request failed." if self._private else str(error.get("message") or f"{method} failed."),
                 code=error.get("code") if isinstance(error.get("code"), int) else None,
-                data=error.get("data"),
+                data=None if self._private else error.get("data"),
             )
 
         result = response.get("result")
@@ -385,6 +467,8 @@ class JsonRpcSession:
                     else f"Failed writing to Codex app-server: {exc}"
                 )
                 self._set_transport_error(message)
+                if self._private:
+                    raise RuntimeError("The private Codex app-server transport failed.") from None
                 raise RuntimeError(message) from exc
 
     def _reader_loop(self, proc: subprocess.Popen[str]) -> None:
@@ -421,6 +505,8 @@ class JsonRpcSession:
         self._set_transport_error(self._exit_message(self._wait_for_exit(proc, timeout=5)))
 
     def _set_transport_error(self, message: str) -> None:
+        if self._private:
+            message = "The private Codex app-server transport failed."
         with self._notification_condition:
             journal = self._transport_error is None and not self._closed
             if self._transport_error is None:
@@ -455,7 +541,7 @@ class JsonRpcSession:
         with self._state_lock:
             tail = " | ".join(self._stderr_tail)
         message = f"Codex app-server exited unexpectedly with code {return_code}."
-        if tail:
+        if tail and not self._private:
             message += f" Codex reported: {tail}"
         return message
 
@@ -472,7 +558,7 @@ class JsonRpcSession:
                     for character in raw_line.decode("utf-8", "replace").strip()
                     if character.isprintable()
                 )
-                if text:
+                if text and not self._private:
                     with self._state_lock:
                         self._stderr_tail.append(text[:CHILD_STDERR_LINE_LIMIT])
         except Exception:
@@ -486,6 +572,133 @@ class JsonRpcSession:
     def _raise_if_broken(self) -> None:
         if self._transport_error:
             raise RuntimeError(self._transport_error)
+
+
+def resolved_codex_binary() -> str:
+    """Pin a managed current-directory switch to the executable we inspected."""
+    found = shutil.which(CODEX_BIN)
+    return str(Path(found or CODEX_BIN).resolve()) if found or os.path.isabs(CODEX_BIN) else CODEX_BIN
+
+
+def codex_cli_version(binary: str | None = None) -> str | None:
+    """Read the exact stable release on every capability or submission check."""
+    try:
+        result = subprocess.run(
+            [binary or resolved_codex_binary(), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env=codex_process_environment(STORAGE_ROOT / "_diagnostics"),
+            cwd="/",
+        )
+        if result.returncode == 0:
+            raw = (result.stdout or result.stderr).strip()
+            match = re.fullmatch(r"codex-cli\s+(\d+\.\d+\.\d+)", raw)
+            if match:
+                return match.group(1)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def workspace_model_qualified(cli_version: str | None, model: str | None) -> bool:
+    if not cli_version or not model:
+        return False
+    return model in QUALIFIED_WORKSPACE_MODELS.get(cli_version, frozenset())
+
+
+def model_supports_hard_max_output_tokens(cli_version: str | None, model: str | None) -> bool:
+    if not cli_version or not model:
+        return False
+    return model in QUALIFIED_HARD_MAX_OUTPUT_MODELS.get(cli_version, frozenset())
+
+
+def workspace_model_in_catalog(models_payload: Any, model: str) -> bool:
+    for entry in normalize_models_payload(models_payload):
+        if not isinstance(entry, dict):
+            continue
+        candidate = optional_string(entry.get("id")) or optional_string(entry.get("model"))
+        if candidate == model:
+            return True
+    return False
+
+
+def image_edit_qualified(cli_version: str | None) -> bool:
+    return bool(cli_version and cli_version in QUALIFIED_IMAGE_EDIT_VERSIONS)
+
+
+def build_workflow_capabilities(
+    *,
+    cli_version: str | None,
+    session_revision: str | None,
+    models_payload: Any,
+    image_generation: bool,
+) -> dict[str, Any] | None:
+    """Builds the versioned workflow qualification object for one account.
+
+    Only an exact CLI release with an explicit model qualification grants a
+    text workflow. Image editing stays withheld until an edit-only runtime
+    contract is qualified.
+    """
+    if not cli_version or not session_revision:
+        return None
+    qualified = QUALIFIED_WORKSPACE_MODELS.get(cli_version, frozenset())
+    text: dict[str, dict[str, bool]] = {}
+    for model in normalize_models_payload(models_payload):
+        if not isinstance(model, dict):
+            continue
+        model_id = optional_string(model.get("id")) or optional_string(model.get("model"))
+        if not model_id or model_id not in qualified:
+            continue
+        text[model_id] = {
+            "workspace": True,
+            "decisions": True,
+            "hardMaxOutputTokens": model_supports_hard_max_output_tokens(cli_version, model_id),
+        }
+    image_editing = bool(
+        image_generation
+        and image_edit_qualified(cli_version)
+        and image_edit.decoder_available()
+    )
+    return {
+        "version": WORKFLOW_CAPABILITIES_VERSION,
+        "runtime": "codex",
+        "sessionRevision": session_revision,
+        "validForSeconds": WORKFLOW_VALID_FOR_SECONDS,
+        "cli": cli_version,
+        "text": text,
+        "imageEditing": image_editing,
+        "imageModel": "codex-image" if image_editing else None,
+    }
+
+
+def account_binding_fingerprint(account_response: Any, rate_limits: Any = None) -> str | None:
+    """Hashes stable account/workspace identity without exposing or reusing it as the revision."""
+    if not isinstance(account_response, dict):
+        return None
+    account = account_response.get("account")
+    if not isinstance(account, dict):
+        return None
+    account_type = optional_string(account.get("type"))
+    if account_type != "chatgpt":
+        return None
+    # The usage response identifies the selected ChatGPT account on the
+    # top-level accountId. A rate-limit bucket or a workspace display name
+    # cannot establish that identity.
+    account_id = optional_string(rate_limits.get("accountId")) if isinstance(rate_limits, dict) else None
+    user_id = optional_string(account_response.get("userId"))
+    if not account_id or not user_id:
+        return None
+    routing = account_response.get("workspaceRouting")
+    if routing is not None and (not isinstance(routing, dict) or optional_string(routing.get("chatgptAccountId")) != account_id):
+        return None
+    identity: dict[str, Any] = {
+        "type": account_type,
+        "userId": user_id,
+        "accountId": account_id,
+    }
+    encoded = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(b"codex-wp-account-binding-v2\0" + encoded).hexdigest()
 
 
 def _check_python_version() -> dict[str, Any]:
@@ -828,13 +1041,110 @@ def auth_file_path(codex_home: Path) -> Path:
     return codex_home / "auth.json"
 
 
+def discard_thread_image_artifacts(codex_home: Path, thread_id: Any) -> int:
+    """Remove the image directory Codex created for one ephemeral thread.
+
+    The directory comes from the sidecar's own per-user home and the thread id
+    that ``thread/start`` returned. A reported ``savedPath`` is never read or
+    deleted, links are unlinked and never followed, subdirectories are left
+    alone and at most IMAGE_ARTIFACT_CLEANUP_LIMIT entries are removed. Best
+    effort: returns the number of removed entries and never raises.
+    """
+    if not isinstance(thread_id, str) or THREAD_ARTIFACT_COMPONENT.fullmatch(thread_id) is None:
+        return 0
+    try:
+        if ARTIFACT_CLEANUP_USES_DIR_FD:
+            return _discard_thread_artifacts_by_descriptor(codex_home, thread_id)
+        return _discard_thread_artifacts_by_path(codex_home, thread_id)
+    except OSError:
+        return 0
+
+
+def _discard_thread_artifacts_by_descriptor(codex_home: Path, thread_id: str) -> int:
+    directory_flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0)
+    removed = 0
+    with ExitStack() as descriptors:
+        # The home is sidecar-owned; the two directories below it are created
+        # by Codex, so they are opened without following links.
+        home_fd = os.open(codex_home, directory_flags)
+        descriptors.callback(os.close, home_fd)
+        images_fd = os.open(GENERATED_IMAGES_DIR, directory_flags | os.O_NOFOLLOW, dir_fd=home_fd)
+        descriptors.callback(os.close, images_fd)
+        thread_fd = os.open(thread_id, directory_flags | os.O_NOFOLLOW, dir_fd=images_fd)
+        descriptors.callback(os.close, thread_fd)
+        with os.scandir(thread_fd) as entries:
+            names = [entry.name for _, entry in zip(range(IMAGE_ARTIFACT_CLEANUP_LIMIT), entries)]
+        for name in names:
+            try:
+                mode = os.stat(name, dir_fd=thread_fd, follow_symlinks=False).st_mode
+                if stat.S_ISREG(mode) or stat.S_ISLNK(mode):
+                    os.unlink(name, dir_fd=thread_fd)
+                    removed += 1
+            except OSError:
+                continue
+        try:
+            os.rmdir(thread_id, dir_fd=images_fd)
+        except OSError:
+            pass
+    return removed
+
+
+def _is_plain_directory(path: Path) -> bool:
+    info = os.lstat(path)
+    reparse = getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    return stat.S_ISDIR(info.st_mode) and not reparse
+
+
+def _discard_thread_artifacts_by_path(codex_home: Path, thread_id: str) -> int:
+    images = codex_home / GENERATED_IMAGES_DIR
+    thread_dir = images / thread_id
+    if not _is_plain_directory(images) or not _is_plain_directory(thread_dir):
+        return 0
+    removed = 0
+    with os.scandir(thread_dir) as entries:
+        candidates = [entry for _, entry in zip(range(IMAGE_ARTIFACT_CLEANUP_LIMIT), entries)]
+    for entry in candidates:
+        try:
+            if entry.is_symlink() or entry.is_file(follow_symlinks=False):
+                os.unlink(entry.path)
+                removed += 1
+        except OSError:
+            continue
+    try:
+        os.rmdir(thread_dir)
+    except OSError:
+        pass
+    return removed
+
+
+@contextmanager
+def discarding_thread_image_artifacts(codex_home: Path) -> Any:
+    """Yield a list for thread ids whose image directories go on exit.
+
+    Enter it before the app-server session so that it exits after the session
+    has closed: no Codex process can still write into the directory.
+    """
+    thread_ids: list[str] = []
+    try:
+        yield thread_ids
+    finally:
+        for thread_id in thread_ids:
+            discard_thread_image_artifacts(codex_home, thread_id)
+
+
 def now_timestamp() -> int:
     return int(time.time())
 
 
 @contextmanager
-def app_server_session(codex_home: Path, *, generation: bool = False) -> Any:
-    session = JsonRpcSession(codex_home, catalog="generation" if generation else None)
+def app_server_session(
+    codex_home: Path, *, generation: bool = False, private: bool = False,
+    binary: str | None = None, workspace_model: str | None = None,
+) -> Any:
+    session = JsonRpcSession(
+        codex_home, catalog="generation" if generation else None,
+        private=private, binary=binary, workspace_model=workspace_model,
+    )
     try:
         session.start()
         yield session
@@ -845,16 +1155,110 @@ def app_server_session(codex_home: Path, *, generation: bool = False) -> Any:
 class RuntimeState:
     def __init__(self) -> None:
         self._lock = threading.RLock()
+        self._user_locks: dict[int, threading.RLock] = {}
         self._login_sessions: dict[str, dict[str, Any]] = {}
 
-    def start_login(self, wp_user_id: int) -> dict[str, Any]:
+    def _user_lock(self, wp_user_id: int) -> threading.RLock:
         with self._lock:
+            lock = self._user_locks.get(wp_user_id)
+            if lock is None:
+                lock = threading.RLock()
+                self._user_locks[wp_user_id] = lock
+            return lock
+
+    @staticmethod
+    def _session_record_path(codex_home: Path) -> Path:
+        return codex_home / SESSION_RECORD_FILE
+
+    def _read_session_record(self, codex_home: Path) -> dict[str, str] | None:
+        path = self._session_record_path(codex_home)
+        try:
+            if path.is_symlink() or not path.is_file():
+                return None
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(record, dict):
+            return None
+        revision = record.get("revision")
+        binding = record.get("binding")
+        if not isinstance(revision, str) or not revision or not isinstance(binding, str) or len(binding) != 64:
+            return None
+        return {"revision": revision, "binding": binding}
+
+    def _write_session_record(self, codex_home: Path, revision: str, binding: str) -> None:
+        ensure_codex_home(codex_home)
+        path = self._session_record_path(codex_home)
+        payload = json.dumps({"revision": revision, "binding": binding}, sort_keys=True).encode("utf-8")
+        temp_path = codex_home / f".wp-session-{uuid.uuid4().hex}.tmp"
+        try:
+            fd = os.open(temp_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(payload)
+            os.replace(temp_path, path)
+        finally:
+            try:
+                temp_path.unlink()
+            except OSError:
+                pass
+
+    def _remove_session_record(self, codex_home: Path) -> None:
+        path = self._session_record_path(codex_home)
+        try:
+            if path.exists() or path.is_symlink():
+                path.unlink()
+        except OSError:
+            pass
+
+    def ensure_session_revision(self, wp_user_id: int, account_response: Any, rate_limits: Any = None) -> str | None:
+        codex_home = user_codex_home(wp_user_id)
+        binding = account_binding_fingerprint(account_response, rate_limits)
+        with self._user_lock(wp_user_id), self._lock:
+            if (binding is None or not auth_file_path(codex_home).is_file()
+                    or self._find_active_login_session(wp_user_id) is not None):
+                self._remove_session_record(codex_home)
+                return None
+            record = self._read_session_record(codex_home)
+            if record is not None and hmac.compare_digest(record["binding"], binding):
+                return record["revision"]
+            revision = "sr_" + secrets.token_urlsafe(24)
+            self._write_session_record(codex_home, revision, binding)
+            return revision
+
+    def active_session_revision(
+        self, wp_user_id: int, account_response: Any, rate_limits: Any = None, *, expected: str | None = None
+    ) -> str | None:
+        codex_home = user_codex_home(wp_user_id)
+        binding = account_binding_fingerprint(account_response, rate_limits)
+        with self._user_lock(wp_user_id), self._lock:
+            record = self._read_session_record(codex_home)
+            if record is None or (expected is not None and not hmac.compare_digest(record["revision"], expected)):
+                # A stale result must never invalidate a newer connection.
+                return None
+            if (binding is None or not hmac.compare_digest(record["binding"], binding)
+                    or not auth_file_path(codex_home).is_file() or self._find_active_login_session(wp_user_id) is not None):
+                self._remove_session_record(codex_home)
+                return None
+            return record["revision"]
+
+    def matches_session_revision(
+        self, wp_user_id: int, revision: Any, account_response: Any, rate_limits: Any = None
+    ) -> bool:
+        supplied = optional_string(revision)
+        if not supplied:
+            return False
+        active = self.active_session_revision(wp_user_id, account_response, rate_limits, expected=supplied)
+        return active is not None and hmac.compare_digest(active, supplied)
+
+    def start_login(self, wp_user_id: int) -> dict[str, Any]:
+        with self._user_lock(wp_user_id), self._lock:
             existing = self._find_active_login_session(wp_user_id)
             if existing is not None:
                 return self._public_login_payload(existing)
 
             auth_session_id = f"auth_{uuid.uuid4().hex[:20]}"
             codex_home = user_codex_home(wp_user_id)
+            self._remove_session_record(codex_home)
             session = JsonRpcSession(codex_home)
             try:
                 session.start()
@@ -925,6 +1329,74 @@ class RuntimeState:
 
     def account_snapshot(self, wp_user_id: int) -> dict[str, Any]:
         codex_home = user_codex_home(wp_user_id)
+        # Serialize managed account reads and their revision write against
+        # disconnect, login completion and starting a private generation.
+        with self._user_lock(wp_user_id):
+            if not auth_file_path(codex_home).is_file():
+                raise HttpError(
+                    "auth_required",
+                    "No stored ChatGPT or Codex auth is available for this WordPress user.",
+                    HTTPStatus.CONFLICT,
+                )
+
+            binary = resolved_codex_binary()
+            cli_version = codex_cli_version(binary)
+            with app_server_session(codex_home, binary=binary) as session:
+                account = session.request("account/read", {"refreshToken": True}, timeout=REQUEST_TIMEOUT)
+                rate_limits = session.request("account/rateLimits/read", timeout=REQUEST_TIMEOUT)
+                models = session.request("model/list", {"includeHidden": False}, timeout=REQUEST_TIMEOUT)
+                capabilities = session.request(
+                    "modelProvider/capabilities/read",
+                    {},
+                    timeout=REQUEST_TIMEOUT,
+                )
+
+            account_payload = normalize_account_payload(account)
+            if not account_payload["authMode"]:
+                raise HttpError(
+                    "auth_required",
+                    "No active Codex account is available for this WordPress user.",
+                    HTTPStatus.CONFLICT,
+                )
+
+            normalized_capabilities = normalize_capabilities_payload(capabilities)
+            revision = self.ensure_session_revision(wp_user_id, account, rate_limits)
+            workflows = build_workflow_capabilities(
+                cli_version=cli_version if cli_version == codex_cli_version(binary) else None,
+                session_revision=revision,
+                models_payload=models,
+                image_generation=normalized_capabilities["imageGeneration"],
+            )
+            if workflows is not None:
+                normalized_capabilities["workflows"] = workflows
+
+            return {
+                "account": account_payload,
+                "authStored": auth_file_path(codex_home).is_file(),
+                "capabilities": normalized_capabilities,
+                "defaultModel": select_default_model(models),
+                "models": normalize_models_payload(models),
+                "rateLimits": normalize_rate_limits_payload(rate_limits),
+            }
+
+    @staticmethod
+    def _require_workspace_model_echo(payload: Any, model: str) -> None:
+        if not isinstance(payload, dict):
+            return
+        echoed = optional_string(payload.get("model"))
+        if echoed is None and isinstance(payload.get("thread"), dict):
+            echoed = optional_string(payload["thread"].get("model"))
+        if echoed is None and isinstance(payload.get("turn"), dict):
+            echoed = optional_string(payload["turn"].get("model"))
+        if echoed is not None and echoed != model:
+            raise HttpError(
+                "workspace_unavailable",
+                "Codex started a different model than the requested Workspace model.",
+                HTTPStatus.CONFLICT,
+            )
+
+    def generate_workspace(self, wp_user_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+        codex_home = user_codex_home(wp_user_id)
         if not auth_file_path(codex_home).is_file():
             raise HttpError(
                 "auth_required",
@@ -932,32 +1404,179 @@ class RuntimeState:
                 HTTPStatus.CONFLICT,
             )
 
-        with app_server_session(codex_home) as session:
-            account = session.request("account/read", {"refreshToken": True}, timeout=REQUEST_TIMEOUT)
-            rate_limits = session.request("account/rateLimits/read", timeout=REQUEST_TIMEOUT)
-            models = session.request("model/list", {"includeHidden": False}, timeout=REQUEST_TIMEOUT)
-            capabilities = session.request(
-                "modelProvider/capabilities/read",
-                {},
-                timeout=REQUEST_TIMEOUT,
-            )
-
-        account_payload = normalize_account_payload(account)
-        if not account_payload["authMode"]:
+        request = normalize_workspace_request(payload)
+        if request["inputText"] and len(request["inputText"].encode("utf-8")) > WORKSPACE_MAX_INPUT_BYTES:
             raise HttpError(
-                "auth_required",
-                "No active Codex account is available for this WordPress user.",
+                "request_too_large",
+                "The Codex Workspace input exceeded the 1 MiB byte limit.",
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+            )
+        binary = resolved_codex_binary()
+        cli_version = codex_cli_version(binary)
+        if not workspace_model_qualified(cli_version, request["model"]):
+            raise HttpError(
+                "workspace_unavailable",
+                "This Codex model is not qualified for Workspace on the installed CLI.",
+                HTTPStatus.CONFLICT,
+            )
+        if request["outputPolicy"] == "required" and not model_supports_hard_max_output_tokens(
+            cli_version, request["model"]
+        ):
+            raise HttpError(
+                "workspace_unavailable",
+                "The installed Codex runtime cannot enforce the required Workspace output maximum.",
                 HTTPStatus.CONFLICT,
             )
 
-        return {
-            "account": account_payload,
+        timeout_seconds = min(TURN_TIMEOUT, request["timeoutMs"] / 1000.0)
+        deadline = time.monotonic() + timeout_seconds
+        stack = ExitStack()
+        lock = self._user_lock(wp_user_id)
+        lock.acquire()
+        try:
+            preflight = stack.enter_context(app_server_session(codex_home, private=True, binary=binary))
+            account = preflight.request("account/read", {"refreshToken": False}, timeout=REQUEST_TIMEOUT)
+            rate_limits = preflight.request("account/rateLimits/read", timeout=REQUEST_TIMEOUT)
+            models = preflight.request("model/list", {"includeHidden": False}, timeout=REQUEST_TIMEOUT)
+            if not self.matches_session_revision(wp_user_id, request["sessionRevision"], account, rate_limits):
+                raise HttpError(
+                    "session_revision_mismatch",
+                    "The Codex account binding changed. Refresh the connection and try again.",
+                    HTTPStatus.CONFLICT,
+                )
+            if not workspace_model_in_catalog(models, request["model"]):
+                raise HttpError(
+                    "workspace_unavailable",
+                    "The linked Codex account does not report this Workspace model.",
+                    HTTPStatus.CONFLICT,
+                )
+
+            session = stack.enter_context(app_server_session(
+                codex_home, generation=True, private=True, binary=binary, workspace_model=request["model"],
+            ))
+            # The process that will submit the request must see the same
+            # account as the preflight process, including its workspace ID.
+            account = session.request("account/read", {"refreshToken": False}, timeout=REQUEST_TIMEOUT)
+            rate_limits = session.request("account/rateLimits/read", timeout=REQUEST_TIMEOUT)
+            if not self.matches_session_revision(wp_user_id, request["sessionRevision"], account, rate_limits):
+                raise HttpError(
+                    "session_revision_mismatch", "The Codex account binding changed. Refresh the connection and try again.",
+                    HTTPStatus.CONFLICT,
+                )
+            thread_params = generation_thread_params()
+            thread_params["model"] = request["model"]
+            response_format = request["responseFormat"]
+            system_instruction = request["systemInstruction"]
+            json_object = isinstance(response_format, dict) and response_format.get("type") == "json_object"
+            if json_object:
+                json_instruction = "Return only valid JSON. Do not include Markdown code fences or surrounding commentary."
+                system_instruction = f"{system_instruction}\n\n{json_instruction}" if system_instruction else json_instruction
+            if system_instruction:
+                thread_params["developerInstructions"] = system_instruction
+
+            thread_started = session.request("thread/start", thread_params, timeout=REQUEST_TIMEOUT)
+            thread_id = require_generation_thread(session, thread_started, image=False)
+            self._require_workspace_model_echo(thread_started, request["model"])
+
+            turn_input: list[dict[str, Any]] = []
+            if request["inputText"]:
+                turn_input.append({"type": "text", "text": request["inputText"]})
+            turn_input.extend(request["inputImages"])
+            turn_payload: dict[str, Any] = {"threadId": thread_id, "input": turn_input}
+            if request["reasoningEffort"]:
+                turn_payload["effort"] = request["reasoningEffort"]
+            if isinstance(response_format, dict) and response_format.get("type") == "json_schema":
+                turn_payload["outputSchema"] = response_format["schema"]
+            if request["outputPolicy"] == "required":
+                turn_payload["maxOutputTokens"] = request["maxOutputTokens"]
+
+            if codex_cli_version(binary) != cli_version:
+                raise HttpError("workspace_unavailable", "The installed Codex CLI changed during the request.", HTTPStatus.CONFLICT)
+            started = session.request(
+                "turn/start",
+                turn_payload,
+                timeout=max(0.0, min(REQUEST_TIMEOUT, timeout_seconds)),
+            )
+            self._require_workspace_model_echo(started, request["model"])
+            turn_id = require_nested_string(started, "turn", "id")
+        except BaseException:
+            stack.close()
+            raise
+        finally:
+            lock.release()
+
+        usage_out: dict[str, Any] = {}
+        try:
+            try:
+                output_text = collect_workspace_reply(session, thread_id, turn_id, deadline, usage_out)
+            except TimeoutError:
+                try:
+                    session.request(
+                        "turn/interrupt",
+                        {"threadId": thread_id, "turnId": turn_id},
+                        timeout=5,
+                    )
+                except Exception:
+                    pass
+                raise
+            rate_limits = session.request("account/rateLimits/read", timeout=REQUEST_TIMEOUT)
+            account = session.request("account/read", {"refreshToken": False}, timeout=REQUEST_TIMEOUT)
+        finally:
+            stack.close()
+
+        if not self.matches_session_revision(wp_user_id, request["sessionRevision"], account, rate_limits):
+            raise HttpError(
+                "session_revision_mismatch",
+                "The Codex account binding changed. Refresh the connection and try again.",
+                HTTPStatus.CONFLICT,
+            )
+
+        structured_output = None
+        if response_format:
+            try:
+                structured_output = parse_strict_workspace_json(
+                    output_text, max_bytes=WORKSPACE_MAX_OUTPUT_BYTES
+                )
+                if (
+                    isinstance(response_format, dict)
+                    and response_format.get("type") == "json_schema"
+                    and is_decision_schema(response_format.get("schema"))
+                ):
+                    if not isinstance(structured_output, dict):
+                        raise ValueError("Decision must be an object.")
+                    arguments_text = structured_output.get("arguments")
+                    if isinstance(arguments_text, str) and arguments_text.strip():
+                        arguments = parse_strict_workspace_json(arguments_text, max_bytes=65536)
+                        if not isinstance(arguments, dict):
+                            raise ValueError("Decision arguments must be an object.")
+            except ValueError:
+                raise HttpError(
+                    "invalid_json_output",
+                    "Codex completed the Workspace turn without returning a valid structured decision.",
+                    HTTPStatus.BAD_GATEWAY,
+                ) from None
+            try:
+                json.dumps(structured_output, allow_nan=False)
+            except ValueError:
+                structured_output = None
+
+        response: dict[str, Any] = {
+            "account": normalize_account_payload(account),
             "authStored": auth_file_path(codex_home).is_file(),
-            "capabilities": normalize_capabilities_payload(capabilities),
-            "defaultModel": select_default_model(models),
-            "models": normalize_models_payload(models),
+            "contractVersion": WORKSPACE_CONTRACT_VERSION,
+            "finishReason": "stop",
+            "model": request["model"],
+            "outputPolicy": request["outputPolicy"],
+            "outputText": output_text,
             "rateLimits": normalize_rate_limits_payload(rate_limits),
+            "requestId": request["requestId"],
+            "scope": request["scope"],
+            "structuredOutput": structured_output,
+            "usage": extract_turn_token_usage(usage_out.get("tokenUsage")),
         }
+        if request["maxOutputTokens"] is not None:
+            response["maxOutputTokens"] = request["maxOutputTokens"]
+        return response
 
     def generate_text(self, wp_user_id: int, payload: dict[str, Any]) -> dict[str, Any]:
         codex_home = user_codex_home(wp_user_id)
@@ -1133,6 +1752,20 @@ class RuntimeState:
                 "No stored ChatGPT or Codex auth is available for this WordPress user.",
                 HTTPStatus.CONFLICT,
             )
+        edit_fields = {
+            "contractVersion",
+            "sessionRevision",
+            "reference",
+            "sourceSha256",
+            "operation",
+            "expectedSha256",
+        }
+        if any(field in payload for field in edit_fields):
+            raise HttpError(
+                "invalid_request",
+                "The image generation endpoint does not accept image edit fields.",
+                HTTPStatus.BAD_REQUEST,
+            )
 
         prompt = require_string(payload.get("prompt"), "prompt")
         request_id = optional_string(payload.get("requestId")) or str(uuid.uuid4())
@@ -1273,13 +1906,221 @@ class RuntimeState:
 
         return response
 
+    def edit_image(self, wp_user_id: int, payload: dict[str, Any]) -> dict[str, Any]:
+        codex_home = user_codex_home(wp_user_id)
+        if not auth_file_path(codex_home).is_file():
+            raise HttpError(
+                "auth_required",
+                "No stored ChatGPT or Codex auth is available for this WordPress user.",
+                HTTPStatus.CONFLICT,
+            )
+
+        request = normalize_image_edit_request(payload)
+        binary = resolved_codex_binary()
+        cli_version = codex_cli_version(binary)
+        if not image_edit_qualified(cli_version) or not image_edit.decoder_available():
+            raise HttpError(
+                "image_edit_unavailable",
+                "Codex image editing is not available for this account.",
+                HTTPStatus.CONFLICT,
+            )
+
+        reference = request["reference"]
+        try:
+            normalized_reference = image_edit.normalize_reference(
+                reference["dataBase64"],
+                reference["mimeType"],
+                reference["sha256"],
+            )
+        except image_edit.ImageEditError as exc:
+            raise _image_edit_reference_error(exc) from None
+
+        operation_id = "op_" + uuid.uuid4().hex
+        # The artifact scope is entered first so that it exits last, after
+        # the session has closed, on success and on every error.
+        with (
+            discarding_thread_image_artifacts(codex_home) as edit_threads,
+            ExitStack() as stack,
+        ):
+            # Match Workspace's submission lock. The account can change while
+            # the decoder runs, but cannot change through the sidecar between
+            # this binding check and submitting the turn.
+            with self._user_lock(wp_user_id):
+                session = stack.enter_context(app_server_session(codex_home, generation=True, private=True, binary=binary))
+                capabilities_payload = session.request(
+                    "modelProvider/capabilities/read",
+                    {},
+                    timeout=REQUEST_TIMEOUT,
+                )
+                if not normalize_capabilities_payload(capabilities_payload)["imageGeneration"]:
+                    raise HttpError(
+                        "image_edit_unavailable",
+                        "Codex image editing is not available for this account.",
+                        HTTPStatus.CONFLICT,
+                    )
+                account = session.request("account/read", {"refreshToken": False}, timeout=REQUEST_TIMEOUT)
+                rate_limits = session.request("account/rateLimits/read", timeout=REQUEST_TIMEOUT)
+                if not self.matches_session_revision(wp_user_id, request["sessionRevision"], account, rate_limits):
+                    raise HttpError(
+                        "session_revision_mismatch",
+                        "The Codex account binding changed. Refresh the connection and try again.",
+                        HTTPStatus.CONFLICT,
+                    )
+
+                thread_params = generation_thread_params(image_generation=True)
+                if request["systemInstruction"]:
+                    thread_params["developerInstructions"] = request["systemInstruction"]
+                thread_started = session.request("thread/start", thread_params, timeout=REQUEST_TIMEOUT)
+                thread_id = require_generation_thread(session, thread_started, image=True)
+                edit_threads.append(thread_id)
+                turn_payload = {
+                    "threadId": thread_id,
+                    "input": [
+                        {"type": "text", "text": build_image_edit_prompt(request["prompt"])},
+                        {
+                            "type": "image",
+                            "url": "data:image/png;base64," + normalized_reference["dataBase64"],
+                        },
+                    ],
+                    "imageEdit": {
+                        "contractVersion": IMAGE_EDIT_CONTRACT_VERSION,
+                        "operation": "edit",
+                        "operationId": operation_id,
+                        "normalizedSha256": normalized_reference["normalizedSha256"],
+                    },
+                }
+                if codex_cli_version(binary) != cli_version:
+                    raise HttpError("image_edit_unavailable", "The installed Codex CLI changed during the request.", HTTPStatus.CONFLICT)
+                deadline = time.monotonic() + TURN_TIMEOUT
+                started = session.request(
+                    "turn/start",
+                    turn_payload,
+                    timeout=max(0.0, min(REQUEST_TIMEOUT, TURN_TIMEOUT)),
+                )
+                turn_id = require_nested_string(started, "turn", "id")
+            events: list[dict[str, Any]] = []
+            token_usage: dict[str, Any] | None = None
+            try:
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(f"Turn timed out after {TURN_TIMEOUT:.1f}s.")
+                    # Consume every notification for this turn so progress
+                    # events cannot accumulate. Only the contract evidence
+                    # (receipt, completed items, errors and the terminal
+                    # event) reaches verification; deltas and item/started
+                    # carry no proof and are dropped.
+                    notification = session.wait_for_notification(
+                        lambda message: isinstance(message, dict) and (
+                            message.get("method") in {"imageEdit/receipt", "thread/tokenUsage/updated"}
+                            or notification_matches_turn(message, turn_id)
+                        ),
+                        timeout=remaining,
+                    )
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Turn timed out after {TURN_TIMEOUT:.1f}s.")
+                    method = notification.get("method") if isinstance(notification, dict) else None
+                    params = notification.get("params") if isinstance(notification, dict) else None
+                    if method == "thread/tokenUsage/updated":
+                        if isinstance(params, dict) and isinstance(params.get("tokenUsage"), dict):
+                            token_usage = params["tokenUsage"]
+                        continue
+                    if method not in IMAGE_EDIT_EVIDENCE_METHODS:
+                        continue
+                    events.append(notification)
+                    if method == "turn/completed":
+                        break
+            except TimeoutError:
+                try:
+                    session.request(
+                        "turn/interrupt",
+                        {"threadId": thread_id, "turnId": turn_id},
+                        timeout=5,
+                    )
+                except Exception:
+                    pass
+                raise
+
+            account_after = session.request("account/read", {"refreshToken": False}, timeout=REQUEST_TIMEOUT)
+            rate_limits_after = session.request("account/rateLimits/read", timeout=REQUEST_TIMEOUT)
+            if not self.matches_session_revision(
+                wp_user_id, request["sessionRevision"], account_after, rate_limits_after
+            ):
+                raise HttpError(
+                    "session_revision_mismatch",
+                    "The Codex account binding changed. Refresh the connection and try again.",
+                    HTTPStatus.CONFLICT,
+                )
+
+        try:
+            verified = image_edit.verify_edit_result(
+                events,
+                {
+                    "operation": "edit",
+                    "threadId": thread_id,
+                    "turnId": turn_id,
+                    "operationId": operation_id,
+                    "normalizedSha256": normalized_reference["normalizedSha256"],
+                },
+            )
+            output = image_edit.normalize_output(verified["imageBase64"])
+        except image_edit.ImageEditError as exc:
+            if exc.code == "image_edit_unavailable":
+                raise HttpError(
+                    "image_edit_unavailable",
+                    "Codex image editing is not available for this account.",
+                    HTTPStatus.CONFLICT,
+                ) from None
+            raise HttpError(
+                "image_edit_failed",
+                "The Codex image edit did not complete.",
+                HTTPStatus.BAD_GATEWAY,
+            ) from None
+
+        if not self.matches_session_revision(wp_user_id, request["sessionRevision"], account_after, rate_limits_after):
+            raise HttpError(
+                "session_revision_mismatch", "The Codex account binding changed. Refresh the connection and try again.",
+                HTTPStatus.CONFLICT,
+            )
+
+        return {
+            "account": normalize_account_payload(account_after),
+            "authStored": auth_file_path(codex_home).is_file(),
+            "contractVersion": IMAGE_EDIT_CONTRACT_VERSION,
+            "finishReason": "stop",
+            "imageBase64": output["dataBase64"],
+            "imageCount": 1,
+            "mimeType": "image/png",
+            "model": "codex-image",
+            "operation": "edit",
+            "rateLimits": normalize_rate_limits_payload(rate_limits_after),
+            "requestId": request["requestId"],
+            "sourceSha256": reference["sha256"],
+            "usage": extract_turn_token_usage(token_usage),
+        }
+
     def clear_session(self, wp_user_id: int) -> None:
-        clear_auth_json(user_codex_home(wp_user_id))
+        codex_home = user_codex_home(wp_user_id)
+        with self._user_lock(wp_user_id), self._lock:
+            # A device-code helper can write auth.json as it finishes. Close
+            # the pending helper before clearing auth, and prevent its watcher
+            # from turning the cancelled login into a completed one.
+            pending = self._find_active_login_session(wp_user_id)
+            if pending is not None:
+                pending["status"] = "error"
+                pending["error"] = "The Codex login was cancelled."
+                pending["updatedAt"] = now_timestamp()
+                rpc = pending.pop("_rpc", None)
+                if rpc is not None:
+                    rpc.close()
+            clear_auth_json(codex_home)
+            self._remove_session_record(codex_home)
 
     def _watch_login_completion(self, auth_session_id: str) -> None:
         session_record: dict[str, Any] | None = None
         rpc_session: JsonRpcSession | None = None
         login_id = ""
+        wp_user_id = 0
 
         try:
             with self._lock:
@@ -1288,6 +2129,7 @@ class RuntimeState:
                     return
                 rpc_session = session_record.get("_rpc")
                 login_id = str(session_record.get("loginId") or "")
+            wp_user_id = int(session_record.get("wpUserId") or 0)
 
             if not rpc_session or not login_id:
                 raise RuntimeError("Runtime login watcher could not access the app-server session.")
@@ -1300,28 +2142,29 @@ class RuntimeState:
             if not isinstance(params, dict):
                 raise RuntimeError("Login completion notification was malformed.")
 
-            with self._lock:
+            with self._user_lock(wp_user_id), self._lock:
                 current = self._login_sessions.get(auth_session_id)
-                if not current:
+                if not current or current.get("status") != "pending":
                     return
                 current["updatedAt"] = now_timestamp()
                 if params.get("success") is True:
                     current["status"] = "completed"
                     current["error"] = None
+                    self._remove_session_record(Path(current["codexHome"]))
                 else:
                     current["status"] = "error"
                     current["error"] = optional_string(params.get("error")) or "Device-code login failed."
         except Exception as exc:
-            with self._lock:
+            with self._user_lock(wp_user_id), self._lock:
                 current = self._login_sessions.get(auth_session_id)
-                if current:
+                if current and current.get("status") == "pending":
                     current["status"] = "error"
                     current["error"] = str(exc)
                     current["updatedAt"] = now_timestamp()
         finally:
             if rpc_session is not None:
                 rpc_session.close()
-            with self._lock:
+            with self._user_lock(wp_user_id), self._lock:
                 current = self._login_sessions.get(auth_session_id)
                 if current:
                     current.pop("_rpc", None)
@@ -1476,6 +2319,16 @@ def build_image_generation_prompt(prompt: str) -> str:
     )
 
 
+def build_image_edit_prompt(prompt: str) -> str:
+    return (
+        "Edit the single attached reference image using the image_gen.imagegen tool. "
+        "Use the edit operation for this reference image and set num_last_images_to_include to 1. "
+        "Do not generate a new image or reply with text-only commentary. "
+        "Use this exact image edit prompt:\n\n"
+        f"{prompt}"
+    )
+
+
 def extract_turn_token_usage(token_usage: Any) -> dict[str, int]:
     """Maps a Codex ``thread/tokenUsage/updated`` payload to the sidecar usage
     contract.
@@ -1539,6 +2392,352 @@ def normalize_text_input_images(value: Any) -> list[dict[str, Any]]:
         images.append(item)
 
     return images
+
+
+def _invalid_workspace_request(message: str) -> HttpError:
+    return HttpError("invalid_request", message, HTTPStatus.BAD_REQUEST)
+
+
+def _require_workspace_int(value: Any, field_name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise _invalid_workspace_request(f"{field_name} must be an integer.")
+    return value
+
+
+def normalize_workspace_request(payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise _invalid_workspace_request("The Workspace request must be a JSON object.")
+
+    version = payload.get("contractVersion")
+    if isinstance(version, bool) or version != WORKSPACE_CONTRACT_VERSION:
+        raise _invalid_workspace_request("Unsupported Workspace contract version.")
+
+    session_revision = optional_string(payload.get("sessionRevision"))
+    if not session_revision:
+        raise _invalid_workspace_request("sessionRevision is required.")
+
+    scope = optional_string(payload.get("scope"))
+    if scope not in WORKSPACE_SCOPES:
+        raise _invalid_workspace_request("scope is invalid.")
+
+    output_policy = optional_string(payload.get("outputPolicy"))
+    if output_policy not in WORKSPACE_OUTPUT_POLICIES:
+        raise _invalid_workspace_request("outputPolicy is invalid.")
+
+    max_output_tokens: int | None = None
+    if output_policy == "required":
+        if "maxOutputTokens" not in payload:
+            raise _invalid_workspace_request("maxOutputTokens is required for the required policy.")
+        max_output_tokens = _require_workspace_int(payload.get("maxOutputTokens"), "maxOutputTokens")
+        if max_output_tokens <= 0 or max_output_tokens > WORKSPACE_MAX_OUTPUT_TOKENS:
+            raise _invalid_workspace_request("maxOutputTokens is out of range.")
+    elif "maxOutputTokens" in payload:
+        raise _invalid_workspace_request("maxOutputTokens is not allowed for the model_default policy.")
+
+    timeout_ms = _require_workspace_int(payload.get("timeoutMs"), "timeoutMs")
+    if timeout_ms <= 0 or timeout_ms > WORKSPACE_MAX_TIMEOUT_MS:
+        raise _invalid_workspace_request("timeoutMs is out of range.")
+
+    model = optional_string(payload.get("model"))
+    if not model:
+        raise _invalid_workspace_request("model is required.")
+
+    raw_input = payload.get("input")
+    input_text = raw_input if isinstance(raw_input, str) and raw_input.strip() else None
+    try:
+        input_images = normalize_text_input_images(payload.get("inputImages"))
+    except RuntimeError as exc:
+        raise _invalid_workspace_request(str(exc)) from None
+    if not input_text and not input_images:
+        raise _invalid_workspace_request("input is required.")
+
+    response_format = payload.get("responseFormat")
+    if response_format is not None:
+        if not isinstance(response_format, dict) or response_format.get("type") not in {"json_object", "json_schema"}:
+            raise _invalid_workspace_request("responseFormat is invalid.")
+        if response_format.get("type") == "json_schema" and not isinstance(response_format.get("schema"), dict):
+            raise _invalid_workspace_request("responseFormat.schema is required.")
+        # General chat has no tools, so it never carries a decision schema.
+        if scope == "general":
+            raise _invalid_workspace_request("General Workspace turns cannot request structured output.")
+
+    request_id = optional_string(payload.get("requestId")) or str(uuid.uuid4())
+    if len(request_id) > 128:
+        raise _invalid_workspace_request("requestId is too long.")
+
+    return {
+        "contractVersion": WORKSPACE_CONTRACT_VERSION,
+        "sessionRevision": session_revision,
+        "scope": scope,
+        "outputPolicy": output_policy,
+        "maxOutputTokens": max_output_tokens,
+        "timeoutMs": timeout_ms,
+        "model": model,
+        "inputText": input_text,
+        "inputImages": input_images,
+        "systemInstruction": optional_string(payload.get("systemInstruction")),
+        "reasoningEffort": optional_string(payload.get("reasoningEffort")),
+        "responseFormat": response_format,
+        "requestId": request_id,
+    }
+
+
+def _invalid_image_edit_request(message: str = "The image edit request is invalid.") -> HttpError:
+    return HttpError("invalid_request", message, HTTPStatus.BAD_REQUEST)
+
+
+def _image_edit_reference_error(exc: image_edit.ImageEditError) -> HttpError:
+    if exc.code == "request_too_large":
+        return HttpError("request_too_large", "The reference image exceeds the allowed limits.", HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+    if exc.code == "image_edit_unavailable":
+        return HttpError("image_edit_unavailable", "Codex image editing is not available for this account.", HTTPStatus.CONFLICT)
+    if exc.code == "invalid_reference":
+        return HttpError("invalid_reference", "The reference image is invalid.", HTTPStatus.BAD_REQUEST)
+    return HttpError("image_edit_failed", "The Codex image edit did not complete.", HTTPStatus.BAD_GATEWAY)
+
+
+def normalize_image_edit_request(payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        raise _invalid_image_edit_request()
+    allowed = {
+        "contractVersion",
+        "requestId",
+        "wpUserId",
+        "sessionRevision",
+        "prompt",
+        "systemInstruction",
+        "reference",
+    }
+    if set(payload) - allowed:
+        raise _invalid_image_edit_request("Unexpected image edit request field.")
+    version = payload.get("contractVersion")
+    if isinstance(version, bool) or version != IMAGE_EDIT_CONTRACT_VERSION:
+        raise _invalid_image_edit_request("Unsupported image edit contract version.")
+    request_id = payload.get("requestId")
+    if not isinstance(request_id, str) or not request_id.strip() or len(request_id) > 128:
+        raise _invalid_image_edit_request("requestId is required.")
+    session_revision = payload.get("sessionRevision")
+    if (
+        not isinstance(session_revision, str)
+        or not session_revision.strip()
+        or len(session_revision) > 256
+    ):
+        raise _invalid_image_edit_request("sessionRevision is required.")
+    prompt = payload.get("prompt")
+    if not isinstance(prompt, str) or not prompt.strip() or len(prompt.encode("utf-8")) > 65536:
+        raise _invalid_image_edit_request("prompt is required.")
+    system_instruction = payload.get("systemInstruction")
+    if system_instruction is not None:
+        if not isinstance(system_instruction, str) or len(system_instruction.encode("utf-8")) > 65536:
+            raise _invalid_image_edit_request("systemInstruction is invalid.")
+        if not system_instruction.strip():
+            system_instruction = None
+    if "reference" not in payload:
+        raise _invalid_image_edit_request("reference is required.")
+    try:
+        reference = image_edit.validate_reference_payload(payload.get("reference"))
+    except image_edit.ImageEditError as exc:
+        raise _image_edit_reference_error(exc) from None
+    return {
+        "contractVersion": IMAGE_EDIT_CONTRACT_VERSION,
+        "requestId": request_id.strip(),
+        "sessionRevision": session_revision.strip(),
+        "prompt": prompt.strip(),
+        "systemInstruction": system_instruction.strip() if isinstance(system_instruction, str) else None,
+        "reference": {
+            "mimeType": reference["mimeType"],
+            "dataBase64": reference["dataBase64"],
+            "sha256": reference["sha256"],
+        },
+    }
+
+
+def _reject_duplicate_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON key.")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(value: str) -> None:
+    raise ValueError("Non-finite values are not valid JSON.")
+
+
+def _validate_json_depth(value: Any, depth: int = 0) -> None:
+    if depth > 32:
+        raise ValueError("JSON nesting is too deep.")
+    if isinstance(value, dict):
+        for child in value.values():
+            _validate_json_depth(child, depth + 1)
+    elif isinstance(value, list):
+        for child in value:
+            _validate_json_depth(child, depth + 1)
+
+
+def parse_strict_workspace_json(raw: str, *, max_bytes: int) -> Any:
+    if len(raw.encode("utf-8")) > max_bytes:
+        raise ValueError("JSON value is too large.")
+    parsed = json.loads(
+        raw,
+        parse_constant=_reject_json_constant,
+        object_pairs_hook=_reject_duplicate_object_pairs,
+    )
+    _validate_json_depth(parsed)
+    return parsed
+
+
+def is_decision_schema(schema: Any) -> bool:
+    if not isinstance(schema, dict):
+        return False
+    properties = schema.get("properties")
+    return isinstance(properties, dict) and all(key in properties for key in ("name", "arguments", "text"))
+
+
+def workspace_notification_matches(message: Any, thread_id: str, turn_id: str) -> bool:
+    if not isinstance(message, dict):
+        return False
+    params = message.get("params")
+    if not isinstance(params, dict):
+        return False
+    message_thread = params.get("threadId")
+    if isinstance(message_thread, str) and message_thread != thread_id:
+        return False
+    direct_turn = params.get("turnId")
+    if isinstance(direct_turn, str):
+        return direct_turn == turn_id
+    turn = params.get("turn")
+    if isinstance(turn, dict) and isinstance(turn.get("id"), str):
+        return turn["id"] == turn_id
+    return False
+
+
+def workspace_final_agent_message(item: Any) -> tuple[str, str] | None:
+    if not isinstance(item, dict) or item.get("type") != "agentMessage":
+        return None
+    for flag in ("hidden", "suppressed", "isHidden", "isSuppressed"):
+        if item.get(flag) is True:
+            return None
+    phase = item.get("phase")
+    if isinstance(phase, str) and phase.strip():
+        normalized_phase = re.sub(r"[^a-z0-9]", "", phase.lower())
+        if normalized_phase not in {"final", "finalanswer"}:
+            return None
+    text = item.get("text")
+    if not isinstance(text, str) or not text.strip():
+        return None
+    if len(text.encode("utf-8")) > WORKSPACE_MAX_OUTPUT_BYTES:
+        raise HttpError(
+            "request_too_large",
+            "The Codex Workspace reply exceeded the 256 KiB byte limit.",
+            HTTPStatus.BAD_GATEWAY,
+        )
+    item_id = optional_string(item.get("id"))
+    if not item_id:
+        raise HttpError(
+            "workspace_generation_failed",
+            "Codex returned a final Workspace message without an identifier.",
+            HTTPStatus.BAD_GATEWAY,
+        )
+    return item_id, text
+
+
+def collect_workspace_reply(
+    session: Any,
+    thread_id: str,
+    turn_id: str,
+    deadline: float,
+    usage_out: dict[str, Any] | None = None,
+) -> str:
+    final_items: dict[str, str] = {}
+
+    def collect_item(item: Any) -> None:
+        if not isinstance(item, dict):
+            return
+        item_type = item.get("type")
+        if item_type == "agentMessage":
+            parsed = workspace_final_agent_message(item)
+            if parsed is None:
+                return
+            item_id, text = parsed
+            if item_id in final_items:
+                if final_items[item_id] != text:
+                    raise HttpError(
+                        "workspace_generation_failed",
+                        "Codex returned conflicting copies of a Workspace message.",
+                        HTTPStatus.BAD_GATEWAY,
+                    )
+                return
+            if final_items:
+                raise HttpError(
+                    "workspace_generation_failed",
+                    "Codex returned more than one final Workspace message.",
+                    HTTPStatus.BAD_GATEWAY,
+                )
+            final_items[item_id] = text
+            return
+        if item_type in WORKSPACE_ALLOWED_ITEM_TYPES:
+            return
+        raise HttpError(
+            "workspace_generation_failed",
+            "Codex returned an unexpected event during a Workspace turn.",
+            HTTPStatus.BAD_GATEWAY,
+        )
+
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Workspace turn timed out.")
+        notification = session.wait_for_notification(
+            lambda message: workspace_notification_matches(message, thread_id, turn_id),
+            timeout=remaining,
+        )
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Workspace turn timed out.")
+        method = notification.get("method")
+        params = notification.get("params")
+        if not isinstance(params, dict):
+            continue
+        if method == "item/agentMessage/delta":
+            continue
+        if method == "thread/tokenUsage/updated":
+            if usage_out is not None and isinstance(params.get("tokenUsage"), dict):
+                usage_out["tokenUsage"] = params["tokenUsage"]
+            continue
+        if method in {"item/started", "item/updated", "item/completed"}:
+            item = params.get("item")
+            if isinstance(item, dict) and item.get("type") not in WORKSPACE_ALLOWED_ITEM_TYPES:
+                raise HttpError(
+                    "workspace_generation_failed",
+                    "Codex returned an unexpected event during a Workspace turn.",
+                    HTTPStatus.BAD_GATEWAY,
+                )
+            if method == "item/completed":
+                collect_item(item)
+            continue
+        if method != "turn/completed":
+            continue
+        turn = require_completed_turn(params.get("turn"))
+        if turn.get("id") != turn_id:
+            raise HttpError(
+                "workspace_generation_failed",
+                "Codex completed a different turn than the submitted Workspace turn.",
+                HTTPStatus.BAD_GATEWAY,
+            )
+        items = turn.get("items")
+        if isinstance(items, list):
+            for item in items:
+                collect_item(item)
+        break
+
+    if len(final_items) != 1:
+        raise HttpError(
+            "workspace_generation_failed",
+            "Codex completed the Workspace turn without one final assistant message.",
+            HTTPStatus.BAD_GATEWAY,
+        )
+    return next(iter(final_items.values()))
 
 
 def require_user_id(value: Any, field_name: str) -> int:
@@ -1643,10 +2842,33 @@ class RuntimeHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A003
         return
 
-    def _dispatch(self) -> None:
-        try:
-            parsed = urlparse(self.path)
+    PRIVATE_RESPONSE_PATHS = frozenset({"/v1/responses/workspace", "/v1/responses/image/edit"})
+    PRIVATE_ERROR_MESSAGES = {
+        "forbidden": "The Codex sidecar only accepts local connections.",
+        "unauthorized": "The Codex sidecar rejected the shared bearer token.",
+        "auth_required": "No stored Codex authentication is available for this WordPress user.",
+        "session_revision_mismatch": "The Codex account binding changed. Refresh the connection and try again.",
+        "workspace_unavailable": "Codex Workspace is not available for this account or model.",
+        "image_edit_unavailable": "Codex image editing is not available for this account.",
+        "invalid_request": "The Codex Workspace request is invalid.",
+        "invalid_json_output": "The Codex Workspace response was not valid JSON.",
+        "invalid_reference": "The reference image is invalid.",
+        "request_too_large": "The Codex request exceeded the allowed size.",
+        "request_timeout": "The Codex request timed out.",
+        "image_edit_failed": "The Codex image edit did not complete.",
+        "workspace_generation_failed": "The Codex Workspace request did not complete.",
+        "runtime_error": "The Codex runtime request failed.",
+        "runtime_policy_rejected": "The Codex runtime policy was not confirmed.",
+    }
 
+    @classmethod
+    def _private_error_message(cls, code: str, default: str) -> str:
+        return cls.PRIVATE_ERROR_MESSAGES.get(code, default)
+
+    def _dispatch(self) -> None:
+        parsed = urlparse(self.path)
+        private_path = parsed.path in self.PRIVATE_RESPONSE_PATHS
+        try:
             if "GET" == self.command and parsed.path in {"/ping", "/healthz"}:
                 self._json_response({"ok": True, **_server_identity(), "codexBin": CODEX_BIN})
                 return
@@ -1684,6 +2906,19 @@ class RuntimeHandler(BaseHTTPRequestHandler):
                 self._json_response(STATE.generate_text(wp_user_id, payload))
                 return
 
+            if "POST" == self.command and "/v1/responses/workspace" == parsed.path:
+                payload = self._read_private_json_body(WORKSPACE_MAX_REQUEST_BYTES)
+                wp_user_id = require_user_id(payload.get("wpUserId"), "wpUserId")
+                self._json_response(STATE.generate_workspace(wp_user_id, payload))
+                return
+
+            if "POST" == self.command and "/v1/responses/image/edit" == parsed.path:
+                payload = self._read_private_json_body(image_edit.MAX_REQUEST_BYTES)
+                wp_user_id = require_user_id(payload.get("wpUserId"), "wpUserId")
+                result = STATE.edit_image(wp_user_id, payload)
+                self._json_response(result, max_bytes=image_edit.MAX_RESPONSE_BYTES)
+                return
+
             if "POST" == self.command and "/v1/responses/image" == parsed.path:
                 payload = self._read_json_body()
                 wp_user_id = require_user_id(payload.get("wpUserId"), "wpUserId")
@@ -1699,16 +2934,22 @@ class RuntimeHandler(BaseHTTPRequestHandler):
 
             self._json_error("not_found", "Runtime route not found.", HTTPStatus.NOT_FOUND)
         except HttpError as exc:
-            self._json_error(exc.code, str(exc), exc.status, data=exc.data)
+            code = exc.code if not private_path or exc.code in self.PRIVATE_ERROR_MESSAGES else "runtime_error"
+            message = str(exc) if not private_path else self._private_error_message(code, "The Codex request failed.")
+            data = None if private_path else exc.data
+            self._json_error(code, message, exc.status, data=data)
         except TimeoutError as exc:
-            self._json_error("request_timeout", str(exc), HTTPStatus.GATEWAY_TIMEOUT)
+            message = str(exc) if not private_path else self._private_error_message("request_timeout", "The Codex request timed out.")
+            self._json_error("request_timeout", message, HTTPStatus.GATEWAY_TIMEOUT)
         except JsonRpcError as exc:
+            message = str(exc) if not private_path else self._private_error_message("runtime_error", "The Codex runtime request failed.")
             self._json_error(
-                "runtime_error", str(exc), HTTPStatus.BAD_GATEWAY,
-                data={"rpcCode": exc.code} if exc.code is not None else None,
+                "runtime_error", message, HTTPStatus.BAD_GATEWAY,
+                data=None if private_path else ({"rpcCode": exc.code} if exc.code is not None else None),
             )
         except Exception as exc:
-            self._json_error("runtime_error", str(exc), HTTPStatus.BAD_GATEWAY)
+            message = str(exc) if not private_path else self._private_error_message("runtime_error", "The Codex runtime request failed.")
+            self._json_error("runtime_error", message, HTTPStatus.BAD_GATEWAY)
 
     def _ensure_local_client(self) -> None:
         client_host = (self.client_address[0] or "").strip()
@@ -1745,8 +2986,43 @@ class RuntimeHandler(BaseHTTPRequestHandler):
             raise RuntimeError("Request body must be a JSON object.")
         return payload
 
-    def _json_response(self, payload: dict[str, Any], status: int = HTTPStatus.OK) -> None:
+    def _read_private_json_body(self, max_bytes: int) -> dict[str, Any]:
+        if self.headers.get("transfer-encoding"):
+            raise HttpError("invalid_request", "The Codex request body length is ambiguous.", HTTPStatus.BAD_REQUEST)
+        lengths = self.headers.get_all("content-length") or []
+        if len(lengths) != 1:
+            raise HttpError("invalid_request", "The Codex request body length is required.", HTTPStatus.BAD_REQUEST)
+        raw_length = str(lengths[0]).strip()
+        if not raw_length.isdigit():
+            raise HttpError("invalid_request", "The Codex request body length is invalid.", HTTPStatus.BAD_REQUEST)
+        length = int(raw_length)
+        if length <= 0:
+            raise HttpError("invalid_request", "The Codex request body is required.", HTTPStatus.BAD_REQUEST)
+        if length > max_bytes:
+            raise HttpError(
+                "request_too_large",
+                "The Codex request exceeded the allowed size.",
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+            )
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise HttpError("invalid_request", "The Codex request body was incomplete.", HTTPStatus.BAD_REQUEST)
+        try:
+            payload = parse_strict_workspace_json(raw.decode("utf-8"), max_bytes=max_bytes)
+        except (ValueError, UnicodeDecodeError):
+            raise HttpError("invalid_request", "The Codex request body is not valid JSON.", HTTPStatus.BAD_REQUEST) from None
+        if not isinstance(payload, dict):
+            raise HttpError("invalid_request", "The Codex request body must be a JSON object.", HTTPStatus.BAD_REQUEST)
+        return payload
+
+    def _json_response(self, payload: dict[str, Any], status: int = HTTPStatus.OK, *, max_bytes: int | None = None) -> None:
         encoded = json.dumps(payload, indent=2).encode("utf-8")
+        if max_bytes is not None and len(encoded) > max_bytes:
+            raise HttpError(
+                "image_edit_failed",
+                "The Codex image edit response exceeded the allowed size.",
+                HTTPStatus.BAD_GATEWAY,
+            )
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(encoded)))

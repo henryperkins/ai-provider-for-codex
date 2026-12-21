@@ -13,7 +13,7 @@ import zipfile
 
 from artifacts import ROOT, SLUG, fetch, sha256, verify_zip
 from codex_release import BINARIES, UPSTREAM, activate, latest_release
-from run import LATEST, QUALIFIED, Run, matrix
+from run import LATEST, QUALIFIED, WORKFLOWS, Run, browser_workflow_calls, matrix, requirements_failed, summarize_workflows
 
 
 class GateTests(unittest.TestCase):
@@ -163,6 +163,119 @@ class GateTests(unittest.TestCase):
                 record = 'FEATURES {"unsupported":' + missing + '}'
                 self.assertTrue(run.step(name, [sys.executable, "-c", f"print({record!r})"]))
         self.assertEqual(run.report["feature_support"], "partial")
+
+    def test_requested_workflows_require_positive_evidence(self):
+        names = list(WORKFLOWS)
+
+        def record(workflow, source, outcome, **extra):
+            return dict({"workflow": workflow, "source": source, "outcome": outcome,
+                         "policy": "verified_edit" if workflow == "image_edit" else "model_default",
+                         "runtime": QUALIFIED if source == "cli" else "fixture", "model": "fixture-model",
+                         "actions": {"generations": 1}, "reason": "" if outcome.endswith("_success") else "fixture",
+                         "capEnforced": False, "step": "fixture-step"}, **extra)
+
+        def gate(records, all_features=False, feature_support="full"):
+            report = {"feature_support": feature_support, "workflows": {}}
+            for row in records:
+                report["workflows"].setdefault(row["workflow"], {"evidence": []})["evidence"].append(row)
+            summarize_workflows(report["workflows"], {"source_tree": "tree", "zip_sha256": "zip"})
+            return report, requirements_failed(report, all_features, names)
+
+        complete = [record(w, s, o) for w in names for s, o in (
+            ("fixture", "simulated_success"), ("browser", "simulated_success"), ("cli", "scripted_success"))]
+        report, failed = gate(complete)
+        self.assertEqual(failed, [])
+        self.assertEqual({n: (report["workflows"][n]["result"], report["workflows"][n]["policy"]) for n in names},
+                         {"general": ("passed", "model_default"), "site": ("passed", "model_default"),
+                          "image_edit": ("passed", "verified_edit")})
+        self.assertEqual(report["workflows"]["site"]["zip_sha256"], "zip")
+
+        # An unrelated speech gap neither masks nor fails the workflow gate.
+        self.assertEqual(gate(complete, feature_support="partial")[1], [])
+        self.assertEqual(gate(complete, all_features=True, feature_support="partial")[1],
+                         ["Complete WordPress AI coverage by the Codex provider"])
+
+        cases = {
+            "missing browser result": ("site", [r for r in complete if (r["workflow"], r["source"]) != ("site", "browser")]),
+            "only a successful refusal": ("image_edit", [r for r in complete if r["workflow"] != "image_edit"]
+                                          + [record("image_edit", s, "expected_refusal") for s in ("fixture", "browser", "cli")]),
+            "simulated edit receipt": ("image_edit", [r for r in complete if (r["workflow"], r["source"]) != ("image_edit", "cli")]
+                                       + [record("image_edit", "fixture", "simulated_success", actions={"image_edit": 1})]),
+            "unverified cap": ("general", [dict(r, policy="required") if r["workflow"] == "general" else r for r in complete]),
+            "no evidence": ("general", [r for r in complete if r["workflow"] != "general"]),
+            "failed check": ("site", complete + [record("site", "fixture", "failed")]),
+        }
+        for case, (workflow, records) in cases.items():
+            with self.subTest(case=case):
+                report, failed = gate(records)
+                self.assertEqual(len(failed), 1, failed)
+                self.assertTrue(failed[0].startswith(f"Workflow {workflow}: "), failed)
+                self.assertNotEqual(report["workflows"][workflow]["result"], "passed")
+
+        # Strict mode counts only when the real runtime enforced the cap.
+        strict = [dict(r, policy="required", capEnforced=r["source"] == "cli") if r["workflow"] == "general" else r
+                  for r in complete]
+        report, failed = gate(strict)
+        self.assertEqual(failed, [])
+        self.assertEqual(report["workflows"]["general"]["policy"], "required")
+
+    def test_workflow_evidence_is_validated_and_bound_to_its_source(self):
+        args = argparse.Namespace(suite="latest", out=self.root, cache=self.root, offline=True)
+        run = Run(args, self.root)
+        run.source = ROOT
+        run.report["codex"] = {"versions": [QUALIFIED]}
+        bridge = "BRIDGE " + json.dumps({"cli": QUALIFIED, "sidecar_sha256": sha256(ROOT / "sidecar/app/main.py")})
+        fixture = {"workflow": "general", "source": "fixture", "outcome": "simulated_success", "policy": "model_default",
+                   "runtime": "fixture", "model": "fixture-model", "actions": {"generations": 2}}
+        cli = dict(fixture, source="cli", outcome="scripted_success", runtime=QUALIFIED)
+
+        def emit(*lines):
+            return [sys.executable, "-c", "".join(f"print({line!r});" for line in lines)]
+
+        def line(data):
+            return "WORKFLOW_RESULT " + json.dumps(data)
+
+        with redirect_stdout(io.StringIO()):
+            self.assertTrue(run.step("fixture-step", emit(line(fixture))))
+            self.assertTrue(run.step("bridge-step", emit(line(cli), bridge)))
+            for case, lines in {
+                "cli without a verified bridge": (line(cli),),
+                "cli from another CLI release": (line(dict(cli, runtime="0.1.0")), bridge),
+                "fixture claiming a scripted success": (line(dict(fixture, outcome="scripted_success")),),
+                "browser record outside the browser result": (line(dict(fixture, source="browser")),),
+                "live record from the local runner": (line(dict(fixture, source="live", outcome="authenticated_success")),),
+                "unknown workflow": (line(dict(fixture, workflow="speech")),),
+                "policy of another workflow": (line(dict(fixture, policy="verified_edit")),),
+                "failure without a reason": (line(dict(fixture, outcome="failed")),),
+                "negative action count": (line(dict(fixture, actions={"generations": -1})),),
+                "not an object": ("WORKFLOW_RESULT []",),
+            }.items():
+                with self.subTest(case=case), self.assertRaises(ValueError):
+                    run.step(case.replace(" ", "-"), emit(*lines))
+        evidence = run.report["workflows"]["general"]["evidence"]
+        self.assertEqual([(r["step"], r["source"], r["outcome"]) for r in evidence],
+                         [("fixture-step", "fixture", "simulated_success"), ("bridge-step", "cli", "scripted_success")])
+
+    def test_browser_workflow_calls_match_the_intercepted_runtime_calls(self):
+        ids = [f"{n:08x}-0000-4000-8000-{n:012x}" for n in range(1, 6)]
+        lines = [f"workspace {ids[0]}", f"workspace {ids[1]}", f"image {ids[2]}", f"text {ids[3]}"]
+        logged = [["text", ids[3]], ["workspace", ids[1]], ["image", ids[2]], ["workspace", ids[0]]]
+        self.assertEqual(browser_workflow_calls(lines, logged),
+                         {"workspace": 2, "text": 1, "image": 1, "image_edit": 0})
+        for case, (intercepted, reported) in {
+            "an edit call, even when logged": (lines + [f"image_edit {ids[4]}"], logged + [["image_edit", ids[4]]]),
+            "an intercepted call missing from the log": (lines, logged[:3]),
+            "a logged call the runtime never received": (lines[:3], logged),
+            "swapped kinds": (lines, [["image", ids[0]], ["workspace", ids[2]]] + logged[:2]),
+            "a repeated call": (lines + lines[:1], logged + logged[3:]),
+            "a malformed request ID": (["workspace not-a-uuid", f"image {ids[2]}"],
+                                       [["workspace", "not-a-uuid"], ["image", ids[2]]]),
+            "no reported calls": (lines, None),
+            "no Workspace call": ([f"image {ids[2]}"], [["image", ids[2]]]),
+            "no image call": (lines[:2], logged[1:2] + logged[3:]),
+        }.items():
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                browser_workflow_calls(intercepted, reported)
 
 
 if __name__ == "__main__":

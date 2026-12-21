@@ -17,6 +17,9 @@ foreach ( [
 	'codex_runtime_base_url',
 	'codex_runtime_bearer_token',
 	'codex_runtime_allowed_models',
+	'codex_workspace_enabled',
+	'codex_image_editing_enabled',
+	'codex_workspace_output_policy',
 	'codex_runtime_suggested_bearer_token',
 	'codex_provider_schema_version',
 	'codex_provider_connector_self_approval_seeded',
@@ -33,6 +36,7 @@ delete_transient( 'codex_provider_last_diagnostics' );
 
 delete_metadata( 'user', 0, 'codex_provider_dismiss_link_notice', true );
 delete_metadata( 'user', 0, 'codex_provider_pending_auth_session', true );
+delete_metadata( 'user', 0, 'codex_provider_link_epoch', true );
 delete_metadata( 'user', 0, 'codex_provider_preferred_model', true );
 
 foreach ( [

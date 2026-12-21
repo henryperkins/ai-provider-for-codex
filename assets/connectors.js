@@ -236,7 +236,27 @@ function buildConnector( config, wpPackages ) {
 				)
 			);
 
+		// The AI plugin's image flag covers generation only; say whether Codex
+		// can also refine a reference image for this account.
+		const imageSummary = ( image ) => {
+			if ( ! image ) {
+				return '';
+			}
+
+			if ( ! image.generation ) {
+				return __( 'Codex images are not available for this account.', 'scriptorium-ai-provider-for-codex' );
+			}
+
+			return image.editing
+				? __( 'Codex can generate and refine images for this account.', 'scriptorium-ai-provider-for-codex' )
+				: __(
+						'Codex can generate images for this account but cannot refine a reference image.',
+						'scriptorium-ai-provider-for-codex'
+				  );
+		};
+
 		let actionArea;
+		let description = props.description;
 		let setupLabel = __( 'Set up Codex runtime', 'scriptorium-ai-provider-for-codex' );
 
 		if ( status?.reason === 'runtime_unreachable' ) {
@@ -340,6 +360,12 @@ function buildConnector( config, wpPackages ) {
 				)
 			);
 		} else {
+			const summary = imageSummary( status.image );
+
+			if ( summary && typeof props.description === 'string' ) {
+				description = `${ props.description } ${ summary }`;
+			}
+
 			actionArea = createElement(
 				Fragment,
 				null,
@@ -373,7 +399,7 @@ function buildConnector( config, wpPackages ) {
 			{
 				logo: props.logo,
 				name: props.name,
-				description: props.description,
+				description,
 				actionArea,
 			}
 		);

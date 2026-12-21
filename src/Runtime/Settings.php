@@ -21,6 +21,11 @@ final class Settings {
 	public const OPTION_RUNTIME_BASE_URL   = 'codex_runtime_base_url';
 	public const OPTION_RUNTIME_BEARER     = 'codex_runtime_bearer_token';
 	public const OPTION_ALLOWED_MODELS     = 'codex_runtime_allowed_models';
+	public const OPTION_WORKSPACE_ENABLED  = 'codex_workspace_enabled';
+	public const OPTION_IMAGE_EDITING_ENABLED = 'codex_image_editing_enabled';
+	public const OPTION_WORKSPACE_OUTPUT_POLICY = 'codex_workspace_output_policy';
+	public const WORKSPACE_OUTPUT_POLICY_REQUIRED = 'required';
+	public const WORKSPACE_OUTPUT_POLICY_MODEL_DEFAULT = 'model_default';
 	public const DEFAULT_RUNTIME_BASE_URL  = 'http://127.0.0.1:4317';
 	private const DEFAULT_SHARED_ENV_FILE  = '/etc/codex-wp-sidecar.env';
 
@@ -51,6 +56,9 @@ final class Settings {
 			self::OPTION_RUNTIME_BASE_URL,
 			self::OPTION_RUNTIME_BEARER,
 			self::OPTION_ALLOWED_MODELS,
+			self::OPTION_WORKSPACE_ENABLED,
+			self::OPTION_IMAGE_EDITING_ENABLED,
+			self::OPTION_WORKSPACE_OUTPUT_POLICY,
 		];
 	}
 
@@ -95,6 +103,72 @@ final class Settings {
 		return self::normalize_allowed_models(
 			get_option( self::OPTION_ALLOWED_MODELS, self::DEFAULT_ALLOWED_MODELS )
 		);
+	}
+
+	/**
+	 * Returns whether the site allows verified Workspace capabilities.
+	 *
+	 * Defaults to following verified capabilities; an explicit off value
+	 * disables the integration immediately.
+	 *
+	 * @return bool
+	 */
+	public static function is_workspace_enabled(): bool {
+		return self::is_enabled_option( self::OPTION_WORKSPACE_ENABLED );
+	}
+
+	/**
+	 * Returns whether the site allows verified image editing capabilities.
+	 *
+	 * @return bool
+	 */
+	public static function is_image_editing_enabled(): bool {
+		return self::is_enabled_option( self::OPTION_IMAGE_EDITING_ENABLED );
+	}
+
+	/**
+	 * Returns the configured Workspace output policy.
+	 *
+	 * @return string `required` or `model_default`.
+	 */
+	public static function get_workspace_output_policy(): string {
+		$value = get_option( self::OPTION_WORKSPACE_OUTPUT_POLICY, self::WORKSPACE_OUTPUT_POLICY_REQUIRED );
+
+		return self::sanitize_workspace_output_policy( $value );
+	}
+
+	/**
+	 * Sanitizes the Workspace output policy option.
+	 *
+	 * @param mixed $value Raw value.
+	 * @return string
+	 */
+	public static function sanitize_workspace_output_policy( $value ): string {
+		$value = is_string( $value ) ? strtolower( trim( $value ) ) : '';
+
+		return self::WORKSPACE_OUTPUT_POLICY_MODEL_DEFAULT === $value
+			? self::WORKSPACE_OUTPUT_POLICY_MODEL_DEFAULT
+			: self::WORKSPACE_OUTPUT_POLICY_REQUIRED;
+	}
+
+	/**
+	 * Sanitizes the Workspace site control.
+	 *
+	 * @param mixed $value Raw value.
+	 * @return string
+	 */
+	public static function sanitize_workspace_enabled( $value ): string {
+		return self::sanitize_toggle( $value );
+	}
+
+	/**
+	 * Sanitizes the image editing site control.
+	 *
+	 * @param mixed $value Raw value.
+	 * @return string
+	 */
+	public static function sanitize_image_editing_enabled( $value ): string {
+		return self::sanitize_toggle( $value );
 	}
 
 	/**
@@ -547,6 +621,52 @@ final class Settings {
 		self::$shared_env_config = $config;
 
 		return self::$shared_env_config;
+	}
+
+	/**
+	 * Reads a boolean site toggle option.
+	 *
+	 * @param string $name Option name.
+	 * @return bool
+	 */
+	private static function is_enabled_option( string $name ): bool {
+		$value = get_option( $name, '1' );
+
+		if ( is_bool( $value ) ) {
+			return $value;
+		}
+
+		if ( is_int( $value ) || is_float( $value ) ) {
+			return 0 !== (int) $value;
+		}
+
+		$normalized = strtolower( trim( (string) $value ) );
+
+		return ! in_array( $normalized, [ '', '0', 'false', 'off', 'no' ], true );
+	}
+
+	/**
+	 * Normalizes a boolean toggle to the stored `1` or `0` string.
+	 *
+	 * @param mixed $value Raw value.
+	 * @return string
+	 */
+	private static function sanitize_toggle( $value ): string {
+		if ( is_bool( $value ) ) {
+			return $value ? '1' : '0';
+		}
+
+		if ( is_int( $value ) || is_float( $value ) ) {
+			return 0 === (int) $value ? '0' : '1';
+		}
+
+		if ( is_string( $value ) ) {
+			$normalized = strtolower( trim( $value ) );
+
+			return in_array( $normalized, [ '', '0', 'false', 'off', 'no' ], true ) ? '0' : '1';
+		}
+
+		return '0';
 	}
 
 	/**

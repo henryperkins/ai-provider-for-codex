@@ -1502,7 +1502,7 @@ require_once ABSPATH . 'wp-admin/includes/user.php';
 						return $preempt;
 					}
 
-					if ( '/v1/responses/image' !== (string) wp_parse_url( $url, PHP_URL_PATH ) ) {
+					if ( ! in_array( (string) wp_parse_url( $url, PHP_URL_PATH ), [ '/v1/responses/image', '/v1/responses/image/edit' ], true ) ) {
 						return $preempt;
 					}
 
@@ -1529,16 +1529,16 @@ require_once ABSPATH . 'wp-admin/includes/user.php';
 							]
 						);
 					} catch ( \Throwable $codex_provider_reference_image_error ) {
-						$codex_provider_reference_image_threw = false !== strpos( $codex_provider_reference_image_error->getMessage(), 'Reference images are not supported yet' );
+						$codex_provider_reference_image_threw = false !== strpos( $codex_provider_reference_image_error->getMessage(), 'Codex image editing is not available' );
 					}
 
 					$codex_provider_assert(
 						true === $codex_provider_reference_image_threw,
-						'Codex image generation should reject reference image inputs until the sidecar supports them.'
+						'Codex image generation should refuse reference image inputs until image editing is verified for the account.'
 					);
 					$codex_provider_assert(
 						0 === count( $codex_provider_reference_image_requests ),
-						'Unsupported reference image prompts should fail before contacting the local runtime.'
+						'Unverified reference image prompts should fail before contacting the local runtime, with no edit or generation fallback.'
 					);
 				}
 			);

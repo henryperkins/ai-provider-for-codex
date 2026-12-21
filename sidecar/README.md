@@ -2,7 +2,7 @@
 
 Local runtime service for `scriptorium-ai-provider-for-codex`.
 
-It wraps `codex app-server`, stores per-user ChatGPT/Codex auth state on disk, and exposes a localhost-only HTTP API for the WordPress plugin. Text-to-image generation is available through this sidecar only when the connected user's Codex runtime reports image-generation capability.
+It wraps `codex app-server`, stores per-user ChatGPT/Codex auth state on disk, and exposes a localhost-only HTTP API for the WordPress plugin. Text-to-image generation is available through this sidecar only when the connected user's Codex runtime reports image-generation capability. WordPress AI Workspace model rounds run only on models qualified for the installed CLI release. Reference-image editing stays unavailable until a CLI release provides a verified edit-only operation.
 
 ## Requirements
 
@@ -50,6 +50,7 @@ during WordPress requests.
 - `CODEX_RUNTIME_REQUEST_TIMEOUT` default: `60`
 - `CODEX_RUNTIME_TURN_TIMEOUT` default: `300` (wall-clock budget from `turn/start` through turn completion, rather than a fresh timeout between events)
 - `CODEX_RUNTIME_LOGIN_TIMEOUT` default: `1800`
+- `CODEX_WP_IMAGE_PYTHON` optional: the interpreter for the bounded reference-image decoder. It defaults to the sidecar's own interpreter. The source checkout's `sidecar/scripts/image-edit-requirements.lock` pins the reviewed Pillow release with hashes; the plugin ZIP does not include it. Install it into a separate environment with `pip install --require-hashes --only-binary=:all: -r` and point this variable at that environment's `python`. The sidecar never installs packages. Without the decoder, image editing is unavailable and everything else keeps working.
 
 ### Generation isolation
 
@@ -61,6 +62,22 @@ The sidecar applies the following controls to generation.
 4. **Thread policy.** Each ephemeral thread must echo `approvalPolicy: "never"`, `sandbox.type: "readOnly"` and `environments: []`. The sidecar checks disabled features for that thread before starting a turn. Native image generation must be disabled for text and enabled for image turns only after the capability check. Unconfirmed policies fail with HTTP 502 `runtime_policy_rejected`.
 
 On timeout, the sidecar attempts `turn/interrupt` for up to five seconds, closes the process, and returns HTTP 504 `request_timeout` without partial output. The default 300-second turn budget stays below the WordPress-side 360-second generation fallback. Setup and post-turn account reads have separate RPC budgets; explicit consumer timeouts and hosting deadlines still apply.
+
+### Workspace and image editing
+
+Workspace rounds use the same isolation as text generation. Each round runs in a new ephemeral thread with native image generation disabled. Workspace requires verified empty native tool declarations. On stock 0.179.0 only `gpt-5.5` qualifies; Code Mode models remain available for ordinary text generation. WordPress AI keeps its ability tools. For Site chat, WordPress sends the round's decision schema as `outputSchema`, and the sidecar returns the structured reply unchanged for WordPress to validate. The sidecar never runs a WordPress ability.
+
+Before inference, the sidecar refuses a Workspace round with HTTP 409 `workspace_unavailable` when:
+
+- the model is not qualified for the freshly checked exact stable CLI release (`QUALIFIED_WORKSPACE_MODELS`) or its current catalog metadata no longer confirms direct tool mode;
+- the linked account no longer reports the model; or
+- the `required` output policy is requested and the release cannot enforce the output maximum.
+
+A changed account binding fails with `session_revision_mismatch` before the round and again when the account is read back after it. Workflow evidence version 2 requires the linked ChatGPT user ID and top-level account ID, with no pending login. The generation process must confirm the same binding. Refresh the WordPress connection after updating the plugin and sidecar. Stock 0.179.0 cannot enforce the maximum, so `QUALIFIED_HARD_MAX_OUTPUT_MODELS` is empty and only the administrator's model-default policy runs. Limits are 1 MiB of input text, 256 KiB of output and a timeout of at most 300,000 ms.
+
+Image editing accepts one PNG, JPEG or WebP reference of up to 8 MiB, 4096 px per side and 12 million pixels, and normalizes it in a bounded worker that runs at most two at a time. Requests and responses are capped at 12 MiB. The sidecar accepts an edit only with proof that Codex's edit path received exactly that image. No released CLI provides such proof, so `QUALIFIED_IMAGE_EDIT_VERSIONS` is empty and `capabilities.imageEditing` stays `false`. Edit turns discard their generated files after each request.
+
+Both routes return fixed error messages and allowlisted error codes. Their app-server sessions drain stderr without retaining child content in the diagnostic tail or the service journal.
 
 ### Host Configuration And Diagnostics
 
@@ -129,4 +146,6 @@ If `/etc/codex-wp-sidecar.env` is readable by PHP, the plugin can load both valu
 - `GET /v1/account/snapshot`
 - `POST /v1/responses/text`
 - `POST /v1/responses/image`
+- `POST /v1/responses/workspace` (one Workspace model round, contract version 1)
+- `POST /v1/responses/image/edit` (contract version 1; refused unless editing is verified)
 - `POST /v1/session/clear`

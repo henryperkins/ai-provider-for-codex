@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -23,6 +24,10 @@ interface_spec = importlib.util.spec_from_file_location("interfaces", SCRIPTS / 
 interfaces = importlib.util.module_from_spec(interface_spec)
 with mock.patch.dict(sys.modules, {"probe": probe}):
     interface_spec.loader.exec_module(interfaces)
+delivery_spec = importlib.util.spec_from_file_location("delivery", SCRIPTS / "offline-tool-surface-probe/delivery.py")
+delivery = importlib.util.module_from_spec(delivery_spec)
+with mock.patch.dict(sys.modules, {"probe": probe}):
+    delivery_spec.loader.exec_module(delivery)
 
 
 class ProbeEvidenceTest(unittest.TestCase):
@@ -123,6 +128,20 @@ class ProbeEvidenceTest(unittest.TestCase):
         self.assertIsNone(entry.get("model_request_error"))
         self.assertEqual(entry["model_request"]["tool_names"], [])
         self.assertEqual(probe.check_scenario(self.report(entry)), [])
+
+    def test_workspace_allowlist_requires_a_passing_direct_text_observation(self):
+        entry = self.post({"model": probe.DIRECT_MODEL, "input": [{"type": "message"}], "tools": []})
+        direct = self.report(entry)
+        self.assertTrue(probe.check_workspace_qualification([direct], "0.179.0"))
+        direct["scenario"] = f"text-workspace-{probe.DIRECT_MODEL}-direct-tool"
+        self.assertEqual(probe.check_workspace_qualification([direct], "0.179.0"), [])
+        self.assertTrue(probe.check_workspace_qualification([], "0.179.0"))
+        with mock.patch.dict(probe.main.QUALIFIED_WORKSPACE_MODELS, {"0.179.0": frozenset({probe.DIRECT_MODEL, probe.CODE_MODE_MODEL})}):
+            self.assertEqual(probe.check_workspace_qualification([direct], "0.179.0"), [
+                f"Workspace-qualified model {probe.CODE_MODE_MODEL} lacks explicit tool-free wire evidence",
+            ])
+        entry["model_request"]["explicit_empty_tools"] = False
+        self.assertTrue(probe.check_workspace_qualification([direct], "0.179.0"))
 
     def test_only_an_explicit_empty_direct_text_surface_passes(self):
         body = {"model": probe.DIRECT_MODEL, "input": [{"type": "message"}]}
@@ -255,6 +274,193 @@ class ProbeEvidenceTest(unittest.TestCase):
         retained = entry["model_request"]["additional_tools"][0]["tools"][0]["tools"][0]
         self.assertEqual(retained["description"], description)
         self.assertTrue(any(entry["model_request_error"] in failure for failure in probe.check_scenario(self.report(entry))))
+
+
+def data_url(png_base64: str) -> str:
+    return "data:image/png;base64," + png_base64
+
+
+class ImageEditEvidenceTest(unittest.TestCase):
+    """I1: only a verified, reference-bound edit may ever unlock image editing."""
+
+    def stock_report(self) -> dict:
+        def image_request(endpoint, fixtures):
+            return {"endpoint": endpoint, "fields": ["images", "model", "prompt"] if fixtures else ["model", "prompt"],
+                    "prompt_matches": True, "file_references": False, "status": 200,
+                    "images": [{"decoded": True, "fixture": name, "sha256": "0" * 64, "mime": "image/png"}
+                               for name in fixtures]}
+
+        def scenario(name, requests, items):
+            saved = [f"generated_images/thread-{name}/fixture-edit.png"] if items else []
+            storage = {"saved_before_cleanup": saved, "fixture_traces_before_cleanup": list(saved),
+                       "saved_path_locations": ["thread-dir"] * len(saved), "cleanup_removed": len(saved),
+                       "saved_after_cleanup": [], "fixture_traces_after_cleanup": []}
+            return {"scenario": name, "reference": delivery.EDIT_SCENARIOS[name][0], "constraint_field": "ignored",
+                    "unexpected_paths": [], "image_requests": requests,
+                    "model_tools": [[probe.IMAGE_TOOL], [probe.IMAGE_TOOL]], "image_items": items,
+                    "receipts": 0, "turn_status": "completed", "verified": False, "storage": storage}
+
+        done = {"status": "completed", "has_result": True, "result_fixture": "C", "operation_bound": False}
+        return {
+            "scenarios": [
+                scenario("select-one-a", [image_request("edits", ["A"])], [done]),
+                scenario("select-one-b", [image_request("edits", ["B"])], [done]),
+                scenario("selection-omitted", [image_request("generations", [])], [done]),
+                scenario("two-requested", [], []),
+            ],
+            "capability": {"imageEditing": False, "imageModel": None},
+            "sidecar_refusal": {"code": "image_edit_unavailable", "backend_requests": 0},
+            "bad_crc_rejected": True,
+        }
+
+    def test_edit_requires_verified_reference(self):
+        self.assertEqual(delivery.check_edit_observations(self.stock_report()), [])
+
+        def mutate(change):
+            report = json.loads(json.dumps(self.stock_report()))
+            change(report)
+            return delivery.check_edit_observations(report)
+
+        by_name = lambda report, name: next(row for row in report["scenarios"] if row["scenario"] == name)  # noqa: E731
+        failing = {
+            "stock claims editing": lambda r: r["capability"].update(imageEditing=True),
+            "stock claims a model": lambda r: r["capability"].update(imageModel="codex-image"),
+            "sidecar contacted backend": lambda r: r["sidecar_refusal"].update(backend_requests=1),
+            "sidecar did not refuse": lambda r: r["sidecar_refusal"].update(code=None),
+            "corrupt png accepted": lambda r: r.update(bad_crc_rejected=False),
+            "verified on stock": lambda r: by_name(r, "select-one-a").update(verified=True),
+            "receipt on stock": lambda r: by_name(r, "select-one-b").update(receipts=1),
+            "operation bound item": lambda r: by_name(r, "select-one-a")["image_items"][0].update(operation_bound=True),
+            "edit carried B for A": lambda r: by_name(r, "select-one-a")["image_requests"][0]["images"][0].update(
+                fixture="B"),
+            "edit carried an unknown image": lambda r: by_name(r, "select-one-b")["image_requests"][0]["images"][0]
+            .update(fixture=None),
+            "two edit requests": lambda r: by_name(r, "select-one-a")["image_requests"].append(
+                by_name(r, "select-one-a")["image_requests"][0]),
+            "generation instead of edit": lambda r: by_name(r, "select-one-a")["image_requests"][0].update(
+                endpoint="generations"),
+            "omitted selection edited": lambda r: by_name(r, "selection-omitted")["image_requests"][0].update(
+                endpoint="edits"),
+            "omitted selection without success": lambda r: by_name(r, "selection-omitted").update(image_items=[]),
+            "unsatisfiable selection generated": lambda r: by_name(r, "two-requested")["image_requests"].append(
+                {"endpoint": "generations", "images": [], "prompt_matches": True, "file_references": False}),
+            "file reference": lambda r: by_name(r, "select-one-a")["image_requests"][0].update(file_references=True),
+            "unexpected path": lambda r: by_name(r, "select-one-a").update(unexpected_paths=["/ps/mcp"]),
+            "unexpected tool": lambda r: by_name(r, "select-one-a").update(model_tools=[["functions.exec"]]),
+            "missing scenario": lambda r: r["scenarios"].pop(),
+            "missing storage evidence": lambda r: by_name(r, "two-requested").pop("storage"),
+            "image saved elsewhere": lambda r: by_name(r, "select-one-a")["storage"].update(
+                saved_path_locations=["elsewhere"]),
+            "scan missed a saved image": lambda r: by_name(r, "select-one-b")["storage"].update(
+                fixture_traces_before_cleanup=[]),
+            "cleanup removed nothing": lambda r: by_name(r, "selection-omitted")["storage"].update(cleanup_removed=0),
+            "saved image left behind": lambda r: by_name(r, "select-one-a")["storage"].update(
+                saved_after_cleanup=["generated_images/thread-select-one-a/fixture-edit.png"]),
+            "image data in cli logs": lambda r: by_name(r, "two-requested")["storage"].update(
+                fixture_traces_after_cleanup=["logs_2.sqlite-wal"]),
+        }
+        for name, change in failing.items():
+            with self.subTest(name=name):
+                self.assertNotEqual(mutate(change), [])
+
+    def test_fixtures_are_distinct_valid_pngs_and_the_old_fixture_is_corrupt(self):
+        decoded = {name: delivery.base64.b64decode(value) for name, value in delivery.FIXTURES.items()}
+        self.assertEqual(len({delivery.hashlib.sha256(raw).hexdigest() for raw in decoded.values()}), 3)
+        for name, raw in decoded.items():
+            with self.subTest(name=name):
+                self.assertEqual(delivery.image_edit.validate_image_structure(raw, "image/png")["mimeType"], "image/png")
+                self.assertEqual(delivery.fixture_name(raw), name)
+        with self.assertRaises(delivery.image_edit.ImageEditError):
+            delivery.image_edit.validate_image_structure(delivery.base64.b64decode(delivery.PNG_BAD_CRC), "image/png")
+
+    def test_image_service_observation_compares_decoded_bytes_and_keeps_no_image_data(self):
+        body = {"prompt": delivery.EDIT_PROMPT, "model": "gpt-image-2", "images": [
+            {"image_url": data_url(delivery.PNG_A)}, {"image_url": "https://example.test/a.png"},
+            {"image_url": data_url(delivery.PNG_B[:-4])}, "not an object"]}
+        observed = delivery.image_service_observation(delivery.EDIT_PATH, body)
+        self.assertEqual(observed["endpoint"], "edits")
+        self.assertEqual([image["fixture"] for image in observed["images"]], ["A", None, None, None])
+        self.assertEqual([image["decoded"] for image in observed["images"]], [True, False, True, False])
+        self.assertNotIn(delivery.PNG_A, json.dumps(observed))
+        self.assertTrue(observed["prompt_matches"])
+        self.assertFalse(observed["file_references"])
+        flagged = delivery.image_service_observation(delivery.IMAGE_PATH, {"prompt": "x", "referenced_image_paths": []})
+        self.assertEqual(flagged["endpoint"], "generations")
+        self.assertTrue(flagged["file_references"])
+        self.assertFalse(flagged["prompt_matches"])
+
+    def edit_handler(self, path, body):
+        handler = delivery.EditBackend.__new__(delivery.EditBackend)
+        raw = json.dumps(body).encode()
+        handler.command = "POST"
+        handler.headers = {"content-length": str(len(raw))}
+        handler.rfile = io.BytesIO(raw)
+        handler.path = path
+        sent = {}
+        handler._send = lambda status, payload, content_type="application/json": sent.update(
+            status=status, payload=payload)
+        with mock.patch.dict(probe.STATE, {"requests": [], "scenario": "edit"}):
+            handler.do_POST()
+        return handler.entry, sent
+
+    def test_recording_image_service_answers_only_the_fixture_prompt(self):
+        entry, sent = self.edit_handler(delivery.EDIT_PATH, {"prompt": delivery.EDIT_PROMPT,
+                                                              "images": [{"image_url": data_url(delivery.PNG_A)}]})
+        self.assertEqual(sent["status"], 200)
+        self.assertEqual(json.loads(sent["payload"])["data"][0]["b64_json"], delivery.PNG_C)
+        self.assertEqual([image["fixture"] for image in entry["image_service"]["images"]], ["A"])
+        entry, sent = self.edit_handler(delivery.IMAGE_PATH, {"prompt": "something else"})
+        self.assertEqual(sent["status"], 400)
+        self.assertEqual(entry["image_service"]["endpoint"], "generations")
+
+    def test_scripted_model_requests_the_scenario_arguments_only_on_a_direct_image_turn(self):
+        handler = delivery.EditBackend.__new__(delivery.EditBackend)
+        arguments = delivery.EDIT_SCENARIOS["select-one-a"][1]
+        handler.entry = {"model_request": {"model": probe.DIRECT_MODEL, "tool_names": [probe.IMAGE_TOOL],
+                                           "input_types": ["message"]}, "model_request_error": None}
+        with mock.patch.dict(probe.STATE, {"edit_arguments": arguments}):
+            items = handler.completion_items()
+            self.assertEqual(items[0]["type"], "function_call")
+            self.assertEqual(json.loads(items[0]["arguments"]), arguments)
+            handler.entry["model_request"]["input_types"] = ["message", "function_call_output"]
+            self.assertEqual(handler.completion_items()[0]["type"], "message")
+        handler.entry["model_request"]["input_types"] = ["message"]
+        with mock.patch.dict(probe.STATE, {"edit_arguments": None}):
+            self.assertEqual(handler.completion_items()[0]["type"], "message")
+
+    def test_stock_image_items_are_summarized_without_their_bytes(self):
+        events = [
+            {"method": "item/completed", "params": {"item": {"type": "imageGeneration", "status": "completed",
+                                                             "result": delivery.PNG_C,
+                                                             "savedPath": "/private/generated_images/t/x.png"}}},
+            {"method": "item/completed", "params": {"item": {"type": "agentMessage", "text": "done"}}},
+            {"method": "item/completed", "params": {"item": {"type": "imageGeneration", "status": "failed",
+                                                             "operationId": "op"}}},
+        ]
+        items = delivery.image_items(events)
+        self.assertEqual(items, [
+            {"status": "completed", "has_result": True, "result_fixture": "C", "operation_bound": False,
+             "saved_path_reported": True},
+            {"status": "failed", "has_result": False, "result_fixture": None, "operation_bound": True,
+             "saved_path_reported": False},
+        ])
+        self.assertNotIn("/private/", json.dumps(items), "a saved path is recorded only as present")
+
+    def test_storage_evidence_scans_for_fixture_bytes_and_paths(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp)
+            thread = home / "generated_images" / "thread-1"
+            thread.mkdir(parents=True)
+            (thread / "out.png").write_bytes(delivery.base64.b64decode(delivery.PNG_C))
+            (home / "logs_2.sqlite").write_bytes(b"prefix " + delivery.PNG_B.replace("/", "\\/").encode() + b" suffix")
+            (home / "config.toml").write_text("model = 'x'\n", encoding="utf-8")
+            self.assertEqual(delivery.saved_images(home), ["generated_images/thread-1/out.png"])
+            self.assertEqual(delivery.fixture_traces(home), ["generated_images/thread-1/out.png", "logs_2.sqlite"])
+            events = [{"method": "item/completed", "params": {"item": {
+                "type": "imageGeneration", "savedPath": str(thread / "out.png")}}},
+                {"method": "item/completed", "params": {"item": {
+                    "type": "imageGeneration", "savedPath": str(home / "elsewhere.png")}}}]
+            self.assertEqual(delivery.saved_path_locations(events, home, "thread-1"), ["thread-dir", "elsewhere"])
 
 
 if __name__ == "__main__":

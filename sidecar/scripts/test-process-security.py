@@ -41,9 +41,15 @@ class ProcessSecurityTest(unittest.TestCase):
             "home = Path(os.environ['CODEX_HOME'])\n"
             "if 'debug' in sys.argv:\n"
             "    (home / 'debug-args').write_text(json.dumps(sys.argv[1:]))\n"
-            "    print(json.dumps({'models': [{'slug': 'account-model', 'display_name': 'Account model',\n"
-            "         'apply_patch_tool_type': 'freeform', 'experimental_supported_tools': ['send_message_to_user_async'], 'supports_search_tool': True}, {'slug': 'other'}]}))\n"
+            "    models = [{'slug': 'account-model', 'display_name': 'Account model',\n"
+            "         'apply_patch_tool_type': 'freeform', 'experimental_supported_tools': ['send_message_to_user_async'], 'supports_search_tool': True}, {'slug': 'other'}]\n"
+            "    if (home / 'workspace-direct').exists(): models[0]['tool_mode'] = None\n"
+            "    if (home / 'workspace-code-mode').exists(): models[0]['tool_mode'] = 'code_mode_only'\n"
+            "    print(json.dumps({'models': models}))\n"
             "    sys.exit(0)\n"
+            "if (home / 'private-failure').exists():\n"
+            "    print('INVENTED-PRIVATE-CHILD-STDERR', file=sys.stderr, flush=True)\n"
+            "    sys.exit(7)\n"
             "for line in sys.stdin:\n"
             "    message = json.loads(line)\n"
             "    if 'id' in message:\n"
@@ -137,6 +143,39 @@ class ProcessSecurityTest(unittest.TestCase):
                 self.fail("Must not start a turn")
         self.assertEqual(error.exception.code, "runtime_policy_rejected")
         self.assertEqual(list(self.home.glob(".wp-models-*")), [])
+
+    def test_workspace_rejects_changed_or_unconfirmed_direct_tool_metadata(self):
+        self.home.mkdir(parents=True)
+        for marker, allowed in (("workspace-direct", True), ("workspace-code-mode", False), (None, True)):
+            with self.subTest(marker=marker):
+                if marker:
+                    (self.home / marker).touch()
+                try:
+                    if allowed:
+                        with main.app_server_session(self.home, generation=True, workspace_model="account-model") as session:
+                            self.assertEqual(session.request("thread/start", {"model": "account-model"})["model"], "account-model")
+                            catalog = json.loads((Path(session._catalog_dir.name) / "models.json").read_text())
+                            self.assertEqual(catalog["models"][0]["tool_mode"], "direct")
+                    else:
+                        with self.assertRaises(main.HttpError), main.app_server_session(
+                            self.home, generation=True, workspace_model="account-model"
+                        ):
+                            self.fail("Workspace accepted a model without verified direct-tool metadata")
+                finally:
+                    if marker:
+                        (self.home / marker).unlink()
+                self.assertEqual(list(self.home.glob(".wp-models-*")), [])
+
+    def test_private_app_server_failure_does_not_write_child_stderr_to_the_journal(self):
+        self.home.mkdir(parents=True)
+        (self.home / "private-failure").touch()
+        for private in (False, True):
+            with self.subTest(private=private), contextlib.redirect_stderr(io.StringIO()) as journal:
+                with self.assertRaises(RuntimeError) as caught:
+                    with main.app_server_session(self.home, private=private):
+                        self.fail("Fixture should exit before the handshake")
+                self.assertEqual("INVENTED-PRIVATE-CHILD-STDERR" in str(caught.exception), not private)
+                self.assertEqual("INVENTED-PRIVATE-CHILD-STDERR" in journal.getvalue(), not private)
 
     @unittest.skipUnless(os.name == "posix", "The optional atomic runtime installer targets Linux")
     def test_runtime_upgrade_during_model_discovery_keeps_the_same_cli_for_launch(self):

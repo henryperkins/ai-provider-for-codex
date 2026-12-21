@@ -95,6 +95,41 @@ versions, tested feature IDs, rejected operations and log paths. The checks
 deliberately verify refusals. A green regression run can coexist with
 `feature_support: partial`. The stricter flag makes that distinction blocking.
 
+### Workflow gate
+
+General Chat, Site Chat and Image Editing are reported separately under
+`workflows` in `results.json`. Each record names its source (`fixture`,
+`browser`, `cli` or `live`), outcome, policy, runtime, model and the
+Workspace, text, image and edit calls it made. A policy passes only with an
+installed-browser success and a real CLI or live success in the same run.
+Only the candidate ZIP's steps produce browser and CLI evidence, and each
+result records the source tree and candidate ZIP hash it refers to. The
+`required` Workspace policy also needs evidence of an enforced output
+maximum. Refusals and fixture successes never complete a workflow.
+
+```bash
+python3 -B scripts/qualification/run.py --suite latest --browser --offline \
+  --require-workflows general,site,image_edit --out "$evidence/workflows"
+```
+
+The browser pass compares the Workspace, image and edit calls the fixture
+runtime received with the actor's new Request Log rows and requires them to
+match exactly. The bridge step drives General and Site turns through the
+installed plugin, the real sidecar and Codex 0.179.0 against a scripted
+model backend. It checks that each qualified Workspace model has an empty
+native tool surface and that the account-listed Code Mode model, strict
+policies and reference edits are refused before any generation. The privacy
+group exercises the actual REST and ability paths, context hook, sink, health
+cache and database rows with content logging enabled and disabled.
+
+On 0.179.0 this command exits 1, and `requirements_failed` names only
+`image_edit`. General and Site are qualified under `model_default` for the
+account-listed `gpt-5.5` on stock Codex 0.179.0. Their `required`
+policy is insufficient until an upstream output-maximum contract exists. See the
+[workflow qualification record](workflow-qualification-2026-12-20.md), the
+[remediation record](workflow-remediation-2026-12-21.md) and
+the [upstream contracts](upstream-contracts-2026-12-20.md).
+
 ### Inputs and isolation
 
 - Preparation fetches SHA-256 pinned WordPress, plugin and tooling archives
@@ -154,6 +189,8 @@ for the full WordPress, SDK and plugin versions.
 ## Intended-host gate
 
 Confirm the intended deployment category before deciding on authentication migration. Select the actual host and service configuration, then validate sidecar startup, loopback/bearer restrictions, per-user isolation, real device-code login, forced refresh, and bounded authorized text/image generation. Record the installed package checksum and Codex version. Do not store credentials in evidence.
+
+After updating both the plugin and sidecar, refresh the linked account to obtain version 2 workflow evidence. Before enabling Workspace on a host, run one authenticated General turn and one Site turn under the chosen output policy. Confirm the Request Log rows, the proposal approval in WordPress and the disable switch. Image editing additionally needs a qualified CLI release and a visual check of a real edit. The [workflow qualification record](workflow-qualification-2026-12-20.md) lists these steps. None has been run for this candidate.
 
 Windows requires its own security qualification. Disabling the shell tool does
 not establish confinement of code-mode `functions.exec`; the observational probe

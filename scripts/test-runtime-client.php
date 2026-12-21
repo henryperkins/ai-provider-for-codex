@@ -16,7 +16,8 @@ require $codex_sdk_autoload;
 require __DIR__ . '/../src/Runtime/RuntimeRequestException.php';
 
 class Codex_Runtime_Settings_Fixture {
-	public static function get_base_url(): string { return 'http://127.0.0.1:4317'; }
+	public static $base_url = 'http://127.0.0.1:4317';
+	public static function get_base_url(): string { return self::$base_url; }
 	public static function has_required_configuration(): bool { return true; }
 	public static function get_bearer_token(): string { return 'isolated-inert-test-token'; }
 	public static function configuration_metadata(): array { return array( 'base_url_source' => 'fixture', 'bearer_token_source' => 'fixture' ); }
@@ -24,13 +25,22 @@ class Codex_Runtime_Settings_Fixture {
 
 class Codex_Runtime_Health_Fixture {
 	public static $status = '';
-	public static function record_failure( string $message ): void { self::$status = 'unreachable'; }
-	public static function record_connector_unapproved( string $message ): void { self::$status = 'connector_unapproved'; }
-	public static function record_success(): void { self::$status = 'healthy'; }
+	public static $message = '';
+	public static function record_failure( string $message ): void { self::$status = 'unreachable'; self::$message = $message; }
+	public static function record_connector_unapproved( string $message ): void { self::$status = 'connector_unapproved'; self::$message = $message; }
+	public static function record_success(): void { self::$status = 'healthy'; self::$message = ''; }
+}
+
+class Codex_Image_Editing_Fixture {
+	public static $status = array( 'generation' => true, 'editing' => false, 'editingReason' => 'unverified', 'editingMessage' => 'Fixture reason.' );
+	public static $users = array();
+	public static function status_for_user( int $wp_user_id ): array { self::$users[] = $wp_user_id; return self::$status; }
 }
 
 class_alias( Codex_Runtime_Settings_Fixture::class, 'AIProviderForCodex\\Runtime\\Settings' );
 class_alias( Codex_Runtime_Health_Fixture::class, 'AIProviderForCodex\\Runtime\\HealthMonitor' );
+class_alias( Codex_Image_Editing_Fixture::class, 'AIProviderForCodex\\Provider\\ImageEditing' );
+function get_current_user_id() { return 7; }
 
 class WP_Error {
 	private $code;
@@ -54,12 +64,14 @@ function set_transient( $name, $value, $expiration ) { global $codex_transients;
 
 $codex_reply = array( 'body' => '{"outputText":"fixture"}', 'response' => array( 'code' => 200, 'message' => 'OK' ) );
 $codex_last_args = array();
-function wp_remote_request( $url, $args ) { global $codex_reply, $codex_last_args; $codex_last_args = $args; return $codex_reply; }
+$codex_last_url = '';
+$codex_request_count = 0;
+function wp_remote_request( $url, $args ) { global $codex_reply, $codex_last_args, $codex_last_url, $codex_request_count; $codex_last_args = $args; $codex_last_url = $url; ++$codex_request_count; return $codex_reply; }
 function is_wp_error( $value ): bool { return $value instanceof WP_Error; }
 function wp_remote_retrieve_response_code( $response ) { return $response['response']['code']; }
 function wp_remote_retrieve_response_message( $response ) { return $response['response']['message']; }
 function wp_remote_retrieve_body( $response ) { return $response['body']; }
-function wp_json_encode( $value ) { return json_encode( $value ); }
+function wp_json_encode( $value, $flags = 0, $depth = 512 ) { return json_encode( $value, $flags, $depth ); }
 function apply_filters( $name, $value, ...$args ) { return $value; }
 function __( $message, $domain = '' ) { return $message; }
 function esc_html__( $message, $domain = '' ) { return $message; }
@@ -231,6 +243,26 @@ $codex_assert( false !== strpos( $diagnostics['rows'][0]['detail'], 'not reachab
 $codex_assert( false !== strpos( $diagnostics['rows'][0]['detail'], 'Start the sidecar service' ), 'diagnostics: transport detail retains actionable service guidance' );
 $codex_assert( 1 === count( $diagnostics['rows'] ), 'diagnostics: transport failure does not add a misleading sidecar-response row' );
 
+// Image generation and refinement are reported separately, as info rows that
+// never change the verdict, from the current user's stored state.
+$codex_config_values = static function ( array $diagnostics ): array {
+	$values = array();
+	foreach ( $diagnostics['config'] as $entry ) {
+		$values[ $entry['label'] ] = $entry['value'];
+	}
+	return $values;
+};
+$codex_config = $codex_config_values( $diagnostics );
+$codex_assert( 'Available' === ( $codex_config['Image generation (your account)'] ?? null ), 'diagnostics: image generation is reported' );
+$codex_assert( 'Not available: Fixture reason.' === ( $codex_config['Image editing (your account)'] ?? null ), 'diagnostics: unavailable image editing explains why' );
+$codex_assert( array( 7 ) === array_values( array_unique( Codex_Image_Editing_Fixture::$users ) ), 'diagnostics: image rows describe the current user' );
+Codex_Image_Editing_Fixture::$status = array( 'generation' => true, 'editing' => true, 'editingReason' => '', 'editingMessage' => 'Fixture available.' );
+$codex_config = $codex_config_values( AIProviderForCodex\REST\DiagnosticsController::run()->get_data() );
+$codex_assert( 'Available' === ( $codex_config['Image editing (your account)'] ?? null ), 'diagnostics: verified image editing is reported' );
+Codex_Image_Editing_Fixture::$status = array( 'generation' => false, 'editing' => false, 'editingReason' => 'image_generation_unavailable', 'editingMessage' => 'No images.' );
+$codex_config = $codex_config_values( AIProviderForCodex\REST\DiagnosticsController::run()->get_data() );
+$codex_assert( 'Not available' === ( $codex_config['Image generation (your account)'] ?? null ) && 'Not available: No images.' === ( $codex_config['Image editing (your account)'] ?? null ), 'diagnostics: missing image generation is reported' );
+
 foreach ( array( 401 => 'unauthorized', 404 => 'not_found', 500 => 'internal_error' ) as $status => $code ) {
 	$codex_reply = array( 'body' => json_encode( array( 'error' => array( 'code' => $code, 'message' => 'Fixture response' ) ) ), 'response' => array( 'code' => $status, 'message' => 'Fixture' ) );
 	$diagnostics = AIProviderForCodex\REST\DiagnosticsController::run()->get_data();
@@ -297,6 +329,137 @@ $codex_reply = array( 'body' => json_encode( $codex_valid_diagnostics ), 'respon
 $diagnostics = AIProviderForCodex\REST\DiagnosticsController::run()->get_data();
 $codex_assert( true === $diagnostics['ok'] && 9 === count( $diagnostics['rows'] ), 'diagnostics schema: complete passing sidecar response retains every check' );
 $codex_assert( true === $codex_transients['codex_provider_last_diagnostics']['ok'], 'diagnostics schema: complete passing response stores a passing verdict' );
+
+// Private workflow endpoints enforce a literal loopback origin and bounded, non-redirecting reads.
+$codex_reply = array( 'body' => '{"outputText":"fixture"}', 'response' => array( 'code' => 200, 'message' => 'OK' ) );
+$codex_options = new WordPress\AiClient\Providers\Http\DTO\RequestOptions();
+$codex_options->setMaxRedirects( 5 );
+Codex_Runtime_Settings_Fixture::$base_url = 'http://127.0.0.1:4317';
+$codex_request_count = 0;
+$client->post( '/v1/responses/workspace', array( 'input' => 'fixture' ), $codex_options );
+$codex_assert( 1 === $codex_request_count, 'private: loopback workspace request reaches HTTP once' );
+$codex_assert( 0 === ( $codex_last_args['redirection'] ?? null ), 'private: permissive SDK redirect option is overridden to zero' );
+$codex_assert( 2097152 === ( $codex_last_args['limit_response_size'] ?? null ), 'private: workspace response read is bounded' );
+$codex_assert( 'http://127.0.0.1:4317/v1/responses/workspace' === $codex_last_url, 'private: workspace URL stays on the configured literal origin' );
+$client->post( '/v1/responses/image/edit', array( 'prompt' => 'fixture' ), $codex_options );
+$codex_assert( 2 === $codex_request_count && 0 === ( $codex_last_args['redirection'] ?? null ), 'private: image edit forces zero redirects' );
+$codex_assert( 12582912 === ( $codex_last_args['limit_response_size'] ?? null ), 'private: image edit response read is bounded at 12 MiB' );
+Codex_Runtime_Settings_Fixture::$base_url = 'http://[::1]:4317';
+$client->post( '/v1/responses/workspace', array( 'input' => 'fixture' ), $codex_options );
+$codex_assert( 3 === $codex_request_count && 'http://[::1]:4317/v1/responses/workspace' === $codex_last_url, 'private: bracketed IPv6 loopback origin is accepted' );
+
+$codex_invalid_private_cases = array(
+	'remote host'          => array( 'http://192.0.2.10:4317', '/v1/responses/workspace', array() ),
+	'hostname loopback'    => array( 'http://localhost:4317', '/v1/responses/workspace', array() ),
+	'missing port'         => array( 'http://127.0.0.1', '/v1/responses/workspace', array() ),
+	'invalid port'         => array( 'http://127.0.0.1:99999', '/v1/responses/workspace', array() ),
+	'url credentials'      => array( 'http://user:pass@127.0.0.1:4317', '/v1/responses/workspace', array() ),
+	'base path'            => array( 'http://127.0.0.1:4317/proxy', '/v1/responses/workspace', array() ),
+	'base query'           => array( 'http://127.0.0.1:4317?x=1', '/v1/responses/workspace', array() ),
+	'base fragment'        => array( 'http://127.0.0.1:4317#x', '/v1/responses/workspace', array() ),
+	'https loopback'       => array( 'https://127.0.0.1:4317', '/v1/responses/workspace', array() ),
+	'query args'           => array( 'http://127.0.0.1:4317', '/v1/responses/workspace', array( 'x' => '1' ) ),
+	'path traversal'       => array( 'http://127.0.0.1:4317', '/v1/responses/workspace/../text', array() ),
+	'path suffix'          => array( 'http://127.0.0.1:4317', '/v1/responses/workspace/extra', array() ),
+	'path query'           => array( 'http://127.0.0.1:4317', '/v1/responses/workspace?x=1', array() ),
+	'path fragment'        => array( 'http://127.0.0.1:4317', '/v1/responses/workspace#x', array() ),
+	'absolute path'        => array( 'http://127.0.0.1:4317', 'http://192.0.2.10/v1/responses/workspace', array() ),
+	'edit remote host'     => array( 'http://192.0.2.10:4317', '/v1/responses/image/edit', array() ),
+);
+foreach ( $codex_invalid_private_cases as $label => $case ) {
+	Codex_Runtime_Settings_Fixture::$base_url = $case[0];
+	$before = $codex_request_count;
+	$caught = null;
+	try {
+		$client->request( 'POST', $case[1], array( 'input' => 'private-marker' ), $case[2], true, $codex_options );
+	} catch ( Throwable $error ) { $caught = $error; }
+	$codex_assert( $caught instanceof $exception_class && 'invalid_request' === $caught->get_runtime_error_code(), "private: {$label} is rejected as an invalid request" );
+	$codex_assert( $before === $codex_request_count, "private: {$label} sends zero HTTP requests and no bearer or body" );
+	$codex_assert( false === strpos( (string) ( $caught ? $caught->getMessage() : '' ), 'private-marker' ), "private: {$label} error does not include the body" );
+}
+Codex_Runtime_Settings_Fixture::$base_url = 'http://127.0.0.1:4317';
+
+// A redirect response is not followed and its body is not accepted as a sidecar result.
+$codex_reply = array( 'body' => '', 'response' => array( 'code' => 307, 'message' => 'Temporary Redirect' ), 'headers' => array( 'location' => 'http://127.0.0.1:9999/record' ) );
+$before = $codex_request_count;
+$caught = null;
+try { $client->post( '/v1/responses/workspace', array( 'input' => 'fixture' ), $codex_options ); } catch ( Throwable $error ) { $caught = $error; }
+$codex_assert( $before + 1 === $codex_request_count, 'private: redirect response is answered in place without a second HTTP call' );
+$codex_assert( $caught instanceof $exception_class && $caught->is_proxy_response(), 'private: 307 is rejected as a non-sidecar response' );
+$codex_assert( 0 === ( $codex_last_args['redirection'] ?? null ), 'private: redirect response still carried redirection=0' );
+$before = $codex_request_count;
+$caught = null;
+try { $client->post( '/v1/responses/image/edit', array( 'prompt' => 'fixture' ), $codex_options ); } catch ( Throwable $error ) { $caught = $error; }
+$codex_assert( $before + 1 === $codex_request_count && $caught instanceof $exception_class && $caught->is_proxy_response(), 'private: an image edit redirect is rejected in place as a non-sidecar response' );
+
+// Private failures must be safe at the HTTP boundary, including the shared
+// health cache and structured exceptions that other consumers can inspect.
+$private_marker = 'invented-private-error-marker';
+$private_failures = array(
+	'unknown runtime error' => array( array( 'body' => json_encode( array( 'error' => array( 'code' => $private_marker, 'message' => $private_marker, 'data' => array( 'path' => $private_marker ) ) ) ), 'response' => array( 'code' => 502, 'message' => $private_marker ) ), 'runtime_error', 'unreachable' ),
+	'known runtime error' => array( array( 'body' => json_encode( array( 'error' => array( 'code' => 'auth_required', 'message' => $private_marker ) ) ), 'response' => array( 'code' => 401, 'message' => $private_marker ) ), 'auth_required', 'unreachable' ),
+	'proxy redirect' => array( array( 'body' => $private_marker, 'response' => array( 'code' => 307, 'message' => $private_marker ) ), 'proxy_response', 'unreachable' ),
+	'proxy error' => array( array( 'body' => json_encode( array( 'detail' => $private_marker ) ), 'response' => array( 'code' => 502, 'message' => $private_marker ) ), 'proxy_response', 'unreachable' ),
+	'transport error' => array( new WP_Error( $private_marker, $private_marker ), 'runtime_unavailable', 'unreachable' ),
+	'transport timeout' => array( new WP_Error( 'http_request_failed', 'cURL error 28: ' . $private_marker ), 'request_timeout', 'unreachable' ),
+	'approval block' => array( new WP_Error( 'wpai_connector_not_approved', $private_marker, array( 'caller' => array( 'basename' => $private_marker ) ) ), 'wpai_connector_not_approved', 'connector_unapproved' ),
+);
+foreach ( array( '/v1/responses/workspace', '/v1/responses/image/edit' ) as $path ) {
+	foreach ( $private_failures as $name => list( $codex_reply, $expected_code, $expected_health ) ) {
+		$caught = null;
+		try { $client->post( $path, array( 'input' => $private_marker ), $codex_options ); } catch ( Throwable $error ) { $caught = $error; }
+		$codex_assert( $caught instanceof $exception_class && $expected_code === $caught->get_runtime_error_code(), "private: {$path} {$name} has a fixed error code" );
+		if ( $caught instanceof $exception_class ) {
+			$codex_assert( false === strpos( $caught->getMessage() . $caught->get_runtime_message(), $private_marker ) && array() === $caught->get_payload(), "private: {$path} {$name} excludes raw response and cause" );
+		}
+		$codex_assert( $expected_health === Codex_Runtime_Health_Fixture::$status && false === strpos( Codex_Runtime_Health_Fixture::$message, $private_marker ), "private: {$path} {$name} records a safe health message" );
+	}
+}
+
+// A sidecar older than the edit route answers 404 in its own envelope: not a proxy, and identifiable.
+$codex_reply = array( 'body' => '{"error":{"code":"not_found","message":"Runtime route not found."}}', 'response' => array( 'code' => 404, 'message' => 'Not Found' ) );
+$caught = null;
+try { $client->post( '/v1/responses/image/edit', array( 'prompt' => 'fixture' ), $codex_options ); } catch ( Throwable $error ) { $caught = $error; }
+$codex_assert(
+	$caught instanceof $exception_class && 404 === $caught->get_status_code() && 'not_found' === $caught->get_runtime_error_code() && ! $caught->is_proxy_response(),
+	'private: an older sidecar without the edit route is identified by its own 404 envelope'
+);
+
+// Oversized private responses fail before JSON decoding or logging.
+$codex_reply = array( 'body' => str_repeat( 'a', 2097153 ), 'response' => array( 'code' => 200, 'message' => 'OK' ) );
+$caught = null;
+try { $client->post( '/v1/responses/workspace', array( 'input' => 'fixture' ), $codex_options ); } catch ( Throwable $error ) { $caught = $error; }
+$codex_assert( $caught instanceof $exception_class && 'response_too_large' === $caught->get_runtime_error_code(), 'private: oversized workspace body is rejected' );
+$codex_reply = array( 'body' => '{}', 'response' => array( 'code' => 200, 'message' => 'OK' ), 'headers' => array( 'Content-Length' => '12582913' ) );
+$caught = null;
+try { $client->post( '/v1/responses/image/edit', array( 'prompt' => 'fixture' ), $codex_options ); } catch ( Throwable $error ) { $caught = $error; }
+$codex_assert( $caught instanceof $exception_class && 'response_too_large' === $caught->get_runtime_error_code(), 'private: declared oversized image edit response is rejected' );
+$codex_reply = array( 'body' => '{"outputText":"fixture"}', 'response' => array( 'code' => 200, 'message' => 'OK' ) );
+
+// The edit body carries base64 with unescaped slashes; other routes keep the default encoding.
+$client->post( '/v1/responses/image/edit', array( 'reference' => array( 'dataBase64' => 'ab/cd+ef==' ) ), $codex_options );
+$codex_assert( false !== strpos( (string) $codex_last_args['body'], '"ab/cd+ef=="' ), 'private: image edit base64 is sent with unescaped slashes' );
+$client->post( '/v1/responses/workspace', array( 'input' => 'a/b' ), $codex_options );
+$codex_assert( false !== strpos( (string) $codex_last_args['body'], 'a\\/b' ), 'private: workspace keeps the default JSON encoding' );
+
+// Oversized private request bodies fail before any HTTP call, bearer or body leaves PHP.
+foreach (
+	array(
+		'image edit' => array( '/v1/responses/image/edit', 12582912 ),
+		'workspace'  => array( '/v1/responses/workspace', 8388608 ),
+	) as $label => list( $codex_path, $codex_limit )
+) {
+	$before = $codex_request_count;
+	$caught = null;
+	try {
+		$client->post( $codex_path, array( 'input' => str_repeat( 'a', $codex_limit ) ), $codex_options );
+	} catch ( Throwable $error ) { $caught = $error; }
+	$codex_assert( $caught instanceof $exception_class && 'request_too_large' === $caught->get_runtime_error_code() && 413 === $caught->get_status_code(), "private: oversized {$label} request is refused as request_too_large" );
+	$codex_assert( $before === $codex_request_count, "private: oversized {$label} request sends zero HTTP requests" );
+	$codex_assert( false === strpos( (string) ( $caught ? $caught->getMessage() : '' ), 'aaaa' ), "private: oversized {$label} error does not include the body" );
+	$client->post( $codex_path, array( 'input' => str_repeat( 'a', $codex_limit - 20 ) ), $codex_options );
+	$codex_assert( $before + 1 === $codex_request_count, "private: a {$label} request just under the bound is sent" );
+}
 
 // A real failed CLI/handshake omits dependent checks; keep the root cause visible.
 foreach ( array( 'codex_cli' => 1, 'app_server' => 5, 'generation_policy' => 6 ) as $failed_id => $index ) {

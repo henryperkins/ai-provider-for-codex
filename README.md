@@ -1,13 +1,15 @@
 # AI Provider for Codex
 
-WordPress AI Client provider plugin for Codex text models and capability-gated Codex image generation using a local sidecar runtime and ChatGPT-managed authentication and billing.
+WordPress AI Client provider plugin for Codex text models, capability-gated Codex image generation and WordPress AI Workspace chat, using a local sidecar runtime and ChatGPT-managed authentication and billing.
 
 ## Architecture
 
 - `LOCAL-SIDECAR-SPEC.md` is the implementation spec for the localhost sidecar architecture.
 - The WordPress plugin stores site runtime settings and per-user connection state locally.
 - A localhost sidecar wraps `codex app-server`, handles device-code login, and keeps auth isolated per WordPress user.
-- The plugin talks only to the local runtime for health checks, account snapshots, text generation, and capability-gated text-to-image generation.
+- The plugin talks only to the local runtime for health checks, account snapshots, text generation, capability-gated text-to-image generation, Workspace model rounds and capability-gated image edits.
+- WordPress AI owns Workspace conversations, tools, approvals and media import. The provider supplies a model client for verified Codex turns and converts each structured Codex reply into one typed ability call or a final answer. It never executes an ability itself.
+- Workspace and image-edit capabilities come from per-user, per-model evidence in the linked account snapshot, bound to an opaque session revision and valid for at most two hours. Catalog membership alone never grants them.
 - Status screens stay read-only and use stored local connection state; explicit connect checks, snapshot refreshes, and live runtime requests reconcile auth against the sidecar.
 - Billing plan display is informational only and mirrors the latest account snapshot; if the runtime stops reporting a plan, the stored value is cleared.
 - If the WordPress AI plugin's experimental Connector Approval feature is enabled, this plugin performs a one-time approval for its own `codex` connector during activation or the next normal boot. AI 1.4 attributes generation requests to the consuming extension: direct AI abilities require approval for `ai/ai.php`, while MCP-mediated abilities require approval for `mcp-adapter/mcp-adapter.php`. Revoking the provider's self-approval does not block provider-owned control requests under that policy. Administrators manage consumer approvals under `Tools > Connector Approvals`.
@@ -20,6 +22,9 @@ WordPress AI Client provider plugin for Codex text models and capability-gated C
 - site settings for runtime base URL, bearer token, and fallback models
 - local tables for per-user connections and connection snapshots
 - snapshot-backed text model catalogs and a synthetic `codex-image` model when Codex reports image support
+- an AI Workspace integration for General and Site chat on verified models, with Site tools limited to the reviewed set WordPress AI admits for the current user
+- an image-editing path for `codex-image` that stays withheld until a Codex release provides a verified edit-only operation
+- site controls for Workspace, the Workspace output policy and image editing under `Settings > Codex Provider`
 - per-user device-code connect, refresh, and disconnect flows
 - REST endpoints for connect, status, refresh, disconnect, and readiness checks
 - local sidecar app under `sidecar/`
@@ -27,7 +32,8 @@ WordPress AI Client provider plugin for Codex text models and capability-gated C
 
 ## Current Status
 
-- [WordPress 7.2 compatibility](docs/compatibility-2026-12-20.md) covers AI 1.6.0 and MCP Adapter 0.7.4, with 0.7.3 retained for comparison. This provider cannot serve AI Workspace chat, speech, embeddings or image refinement. The [CLI and SDK review](docs/compatibility-2026-12-20.md#codex-01790-cli-and-sdks) explains the available Codex interfaces. Online verification now resolves the latest stable CLI. The last verified reference is 0.179.0.
+- [WordPress 7.2 compatibility](docs/compatibility-2026-12-20.md) covers AI 1.6.0 and MCP Adapter 0.7.4, with 0.7.3 retained for comparison. The [CLI and SDK review](docs/compatibility-2026-12-20.md#codex-01790-cli-and-sdks) explains the available Codex interfaces. Online verification now resolves the latest stable CLI. The last verified reference is 0.179.0.
+- The [workflow qualification record](docs/workflow-qualification-2026-12-20.md) and [remediation record](docs/workflow-remediation-2026-12-21.md) report General Chat, Site Chat and Image Editing separately. On stock Codex 0.179.0, Workspace is qualified for `gpt-5.5` when the linked account reports that model and a verified account/workspace identity. Choose the model-default output policy explicitly because the stock app-server cannot enforce the 16,384-token maximum. Refresh the connection after upgrading the plugin and sidecar to obtain version 2 workflow evidence. Image editing stays withheld until the edit-only operation is verified. Speech and embeddings remain unsupported. The [upstream contracts](docs/upstream-contracts-2026-12-20.md) specify the missing Codex and WordPress AI changes.
 - v2.1.2 completed the eight-configuration local qualification matrix against the audited WordPress AI 1.4.0, MCP Adapter 0.7.0 and PHP AI Client 1.5.0 targets, with Codex stable 0.162.1. See the [retained findings and qualification report](docs/upstream-remediation-2026-10-11.md).
 - Intended-host device-code authentication, forced refresh and one WordPress text generation succeeded, with a persisted success log. Live image generation, complete production error/de-duplication coverage and reboot recovery remain unverified; the logging bridge remains.
 - Phase 1 functional cutover to the localhost runtime is complete.
@@ -65,7 +71,11 @@ python3 -B scripts/qualification/run.py --suite sdks --out "$HOME/codex-sdk-clie
 
 Each command needs a new output path. Use `--offline` after preparing the
 corresponding cache and images. Add `--require-all-features` to a WordPress run
-to fail on unsupported AI capabilities as well as regressions. The comparison
+to fail on unsupported AI capabilities as well as regressions. Add
+`--require-workflows general,site,image_edit` to a `--browser` run to require,
+for each named workflow, an installed-browser pass and real CLI contract
+evidence under one recorded policy. On stock 0.179.0 that gate fails for
+`image_edit` by design. The comparison
 command checks two earlier releases. The separate `sdks` command exercises
 the official Python and TypeScript clients against a local mock.
 

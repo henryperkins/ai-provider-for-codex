@@ -126,7 +126,7 @@ class GenerationContractTest(unittest.TestCase):
         fixture = FixtureSession(notifications, capabilities, started, on_wait=on_wait)
 
         @contextmanager
-        def open_session(codex_home, *, generation=False):
+        def open_session(codex_home, *, generation=False, binary=None):
             self.assertIs(generation, generation_expected)
             self.assertEqual(codex_home, self.storage / "users" / "123")
             yield fixture

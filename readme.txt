@@ -14,9 +14,9 @@ Local-runtime Codex provider for the WordPress AI Client.
 
 Scriptorium AI Provider for Codex adds a `codex` provider to the WordPress AI Client and sends text-generation and capability-gated text-to-image requests through a localhost runtime that runs on the same host as WordPress.
 
-Text models accept image inputs for tasks such as alt text. The separate `codex-image` model becomes available only when the connected user's runtime reports image-generation support. It generates images from text. It does not edit reference images or support masks or variations.
+Text models accept image inputs for tasks such as alt text. The separate `codex-image` model becomes available only when the connected user's runtime reports image-generation support. It generates images from text. Editing a reference image is implemented but stays unavailable until a Codex release provides a verified edit-only operation, so image refinement is refused without falling back to a new generation. Masks and variations are not supported.
 
-With WordPress AI 1.6, Codex supports language-model content classification. AI Workspace chat, text to speech and embedding-based classification remain unavailable. General Chat requires an enforceable output limit and Site Chat also requires function calling.
+With WordPress AI 1.6, Codex supports language-model content classification and can serve AI Workspace chat. General Chat holds a multi-turn conversation without site access. Site Chat reads permitted site content through the WordPress abilities that Workspace admits for the current user, and every proposed change waits for that user's approval in WordPress. On stock Codex 0.179.0, Workspace requires the gpt-5.5 model and verified evidence from the user's linked ChatGPT account and workspace. Refresh the connection after updating both the plugin and sidecar to obtain version 2 workflow evidence. WordPress AI expects a 16,384-token output maximum per model round, which Codex 0.179.0 cannot enforce, so Workspace stays off until an administrator chooses the Codex model default output policy. Text to speech and embedding-based classification remain unavailable.
 
 This plugin is intended for self-managed environments that can run a local service. It is not intended for shared hosting or managed hosts that cannot run background processes.
 
@@ -31,6 +31,8 @@ Features:
 * stores per-user connection metadata and cached runtime snapshots in WordPress
 * discovers available models from each user's local runtime snapshot, with site fallback models before a user connects
 * exposes `codex-image` for text-to-image generation when the user's Codex runtime advertises image-generation capability
+* serves WordPress AI Workspace General and Site chat on models verified for the user's linked account
+* lets administrators turn Workspace and image editing off independently and choose the Workspace output policy
 * exposes local status and connect, disconnect, and refresh flows for the admin UI
 
 Runtime requirements:
@@ -99,6 +101,8 @@ When a user connects an account or sends a request through the provider, data ex
 
 * prompt text and system instructions submitted through the WordPress AI Client
 * image prompts submitted through the WordPress AI Client when `codex-image` is selected
+* AI Workspace conversation history, the Workspace system instruction, the names and schemas of the abilities offered for the turn, and the site content those abilities return to the model
+* a reference image and its edit instructions, when image editing is available and a user refines an image
 * the selected model ID and optional response-format schema
 * generated image data returned by Codex for requested image results
 * account, capability, model-catalog, and rate-limit metadata returned by the Codex runtime
@@ -119,13 +123,17 @@ This plugin stores the following data in WordPress:
 * cached model, capability, and rate-limit snapshots
 * pending device-code session metadata
 * each user's preferred model selection
+* verified Workspace and image-editing capabilities inside each snapshot, including an opaque session revision that contains no email address or token
+* the Workspace, Workspace output policy and image editing site settings
 
-When WordPress AI Request Logging is enabled, log entries can contain prompt and response previews. The `wpai_request_log_context` filter receives the entry before storage. Callbacks can see previews even when the logging settings omit them from the database.
+WordPress AI stores Workspace conversations, proposals and imported images. This plugin does not copy them.
+
+When WordPress AI Request Logging is enabled, log entries can contain prompt and response previews. The `wpai_request_log_context` filter receives the entry before storage. Callbacks can see previews even when the logging settings omit them from the database. Workspace and image-edit entries never include previews, images or file paths. They record only the operation, user, model, duration, token usage, status and request ID.
 
 This plugin stores the following data outside WordPress in the local sidecar storage directory, typically under `/var/lib/codex-wp/users/<wp_user_id>/`:
 
 * per-user Codex auth files such as `auth.json`
-* Codex-managed generated image artifacts, when the runtime writes them for image-generation turns
+* Codex-managed generated image artifacts, when the runtime writes them for image-generation turns. Edit turns discard theirs after each request.
 * other Codex-managed local runtime files created by the `codex` CLI for that user
 
 The sidecar is designed for localhost-only communication between WordPress and the runtime. It uses a shared bearer token for authentication and does not send data to external services until an administrator configures the runtime and a user initiates account connection or request execution.

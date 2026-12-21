@@ -40,12 +40,38 @@ and individual outcomes.
   the image tool. Missing observations, invalid tool declarations and
   tool results fail the observational check. It returns only fixed text
   and verifies that an image turn rejects that text.
+- Every model in `QUALIFIED_WORKSPACE_MODELS` for the tested release must
+  complete a real private Workspace round with an explicitly empty native
+  tool array. This exercises the direct-mode catalog preparation as well as the
+  restricted turn. The WordPress bridge separately exercises both Workspace scopes
+  with the qualified `gpt-5.5` and verifies that an account-listed Code Mode
+  model is refused before a generation request.
 - [Native image delivery](delivery.py) uses a separate container. On a
   direct-tool image turn its mock asks for one fixed, file-free image call,
   supplies known PNG bytes at the image endpoint, then receives the tool
   result. The sidecar must return those bytes and the request ID after a
   completed image item. This verifies the CLI path with an inert backend.
   No real image service, user account or model-supplied program is used.
+- The same run records image edit observations in `image-edit.json`. Each
+  scenario attaches one inline reference (fixture A, or B in a fresh thread)
+  plus the proposed `imageEdit` turn constraint, and the scripted model picks
+  the selection. A recording image service decodes every image part and
+  compares its bytes with the fixtures, keeping only hashes. On 0.179.0 a
+  selection of one sends exactly one `/images/edits` request carrying the
+  reference, an omitted selection sends `/images/generations` yet reports
+  the same successful image item, and asking for two with one supplied
+  produces no image. The CLI ignores the constraint and sends no receipt, so
+  no turn passes the sidecar's edit verification, the sidecar's own edit
+  endpoint refuses before any request, and image editing stays unavailable.
+  Each image turn also saves its PNG under
+  `CODEX_HOME/generated_images/<thread id>/` and reports it as `savedPath`.
+  After the session exits, the run applies the sidecar's edit cleanup to that
+  per-request directory. Then it scans every file in the per-user home,
+  including the CLI's own SQLite logs, for fixture bytes or base64. The
+  pre-cleanup scan must find each saved image, the cleanup must remove it,
+  and no fixture data may remain.
+  A release that changes any of these results fails the check and needs
+  review before `QUALIFIED_IMAGE_EDIT_VERSIONS` can change.
 - [Interface observations](interfaces.py) compare a control image-input
   turn with one adding an inert dynamic function and two prospective token
   fields. The raw app-server schema, CLI help and observed wire fields go

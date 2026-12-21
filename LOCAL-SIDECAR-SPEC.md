@@ -58,6 +58,7 @@ This design does not try to:
 - Phase 2 terminology cleanup is complete.
 - Active plugin code is runtime-only.
 - Schema version `6` stores account capabilities in connection snapshots so image generation can fail closed when unsupported.
+- Snapshots also carry version 2 workflow evidence (`capabilities.workflows`) that gates WordPress AI Workspace and image editing per user, per model and per CLI release. On stock Codex 0.179.0, `gpt-5.5` is the only qualified Workspace model, Workspace requires the administrator's model-default output policy, and image editing stays unavailable. Refresh after updating the plugin and sidecar to replace version 1 evidence. See the [workflow remediation record](docs/workflow-remediation-2026-12-21.md).
 
 ## Core Design Decisions
 
@@ -345,6 +346,7 @@ Notes:
 - `planType` may be `null` or an empty string.
 - WordPress treats this snapshot as the source of truth for displayed billing-plan information and clears stale local values when a fresh snapshot omits them.
 - WordPress treats `capabilities.imageGeneration === true` as the only signal that the synthetic `codex-image` model can be advertised for that user.
+- `capabilities.workflows` version 2 lists the models qualified for Workspace on the exact stable CLI release and whether image editing is verified. The sidecar requires the ChatGPT `userId` returned by `account/read` and the top-level `accountId` returned by `account/rateLimits/read`. It binds the random `sessionRevision` to a hash of both identifiers, rotates it on binding change or loss, and withholds evidence during pending login. WordPress rejects obsolete schema versions and expires the evidence after `validForSeconds` or connection expiry. Catalog membership alone never grants a workflow. [How it works](sidecar/HOW-IT-WORKS.md#workflow-qualification) describes every field.
 - If this route returns `409 auth_required`, WordPress clears the local connection state and prompts the user to reconnect.
 
 ### `POST /v1/responses/text`
@@ -445,6 +447,104 @@ Notes:
 - The returned `imageBase64` is the result passed back to WordPress. `artifacts.savedPath` is diagnostic local-runtime metadata, not a public URL.
 - Token usage defaults to zeroes when Codex does not emit usable token data for an image turn.
 
+### `POST /v1/responses/workspace`
+
+Purpose:
+
+- run one WordPress AI Workspace model round for one connected user
+
+Request (contract version 1):
+
+```json
+{
+  "contractVersion": 1,
+  "wpUserId": 123,
+  "requestId": "4f1c2d0e-8a51-4c3e-9d0a-2b7e6f1a9c55",
+  "sessionRevision": "sr_...",
+  "scope": "site",
+  "outputPolicy": "model_default",
+  "timeoutMs": 120000,
+  "model": "gpt-5.5",
+  "input": "USER: What is this site called?",
+  "systemInstruction": "...",
+  "responseFormat": { "type": "json_schema", "schema": { "...": "..." } }
+}
+```
+
+Response:
+
+```json
+{
+  "contractVersion": 1,
+  "requestId": "4f1c2d0e-8a51-4c3e-9d0a-2b7e6f1a9c55",
+  "model": "gpt-5.5",
+  "scope": "site",
+  "outputPolicy": "model_default",
+  "outputText": "{\"name\":\"wpab__ai__get-site-info\",\"arguments\":\"{}\",\"text\":\"\"}",
+  "structuredOutput": { "name": "wpab__ai__get-site-info", "arguments": "{}", "text": "" },
+  "finishReason": "stop",
+  "usage": { "inputTokens": 0, "outputTokens": 0, "reasoningOutputTokens": 0 },
+  "account": {},
+  "authStored": true,
+  "rateLimits": {}
+}
+```
+
+Notes:
+
+- Qualified Workspace text models require explicit wire evidence of an empty native tool list. The sidecar accepts unset or `direct` tool mode metadata for the qualified model on 0.179.0, sets `tool_mode: direct` in the restricted catalog, and rejects Code Mode before starting a thread. For Site rounds the decision schema travels as `outputSchema`, and WordPress validates the decision and dispatches any ability itself. General rounds cannot carry `responseFormat`.
+- The round is refused before inference with `409 workspace_unavailable` for a model that is unqualified for the installed release or missing from the account. It is also refused for a `required` policy (which carries `maxOutputTokens`) that the release cannot enforce. A changed account binding returns `409 session_revision_mismatch`.
+- Limits: an 8 MiB body with one exact `Content-Length`, 1 MiB of input text, 256 KiB of output and a `timeoutMs` of at most 300,000.
+- WordPress keeps conversation scope fixed, including when evidence is absent or a different provider is selected. Before submission and after the response it re-resolves the current actor, connection revision, selected model, effective output policy and maximum, Workspace permission and connector approval. The local connection mutation lock serializes the final link comparison and database writes with disconnect and stale authentication cleanup. An opaque user-meta epoch detects a concurrent disconnect even when the previous local link was absent.
+- Private errors use allowlisted codes and fixed messages. WordPress excludes raw transport errors from the health cache and the sidecar drains private child stderr without recording its content in the service journal.
+
+### `POST /v1/responses/image/edit`
+
+Purpose:
+
+- edit one reference image for one connected user, once a CLI release provides a verified edit-only operation
+
+Request (contract version 1, no other fields accepted):
+
+```json
+{
+  "contractVersion": 1,
+  "wpUserId": 123,
+  "requestId": "0b6f1f5e-3c1a-4d8e-a2f4-7d9e0c1b2a33",
+  "sessionRevision": "sr_...",
+  "prompt": "Make the sky overcast.",
+  "systemInstruction": null,
+  "reference": { "mimeType": "image/png", "dataBase64": "iVBORw0KGgo...", "sha256": "..." }
+}
+```
+
+Response:
+
+```json
+{
+  "contractVersion": 1,
+  "requestId": "0b6f1f5e-3c1a-4d8e-a2f4-7d9e0c1b2a33",
+  "model": "codex-image",
+  "operation": "edit",
+  "sourceSha256": "...",
+  "mimeType": "image/png",
+  "imageBase64": "iVBORw0KGgo...",
+  "imageCount": 1,
+  "finishReason": "stop",
+  "usage": { "inputTokens": 0, "outputTokens": 0, "reasoningOutputTokens": 0 },
+  "account": {},
+  "authStored": true,
+  "rateLimits": {}
+}
+```
+
+Notes:
+
+- While `QUALIFIED_IMAGE_EDIT_VERSIONS` is empty, which covers every released CLI so far, the route returns `409 image_edit_unavailable` before starting Codex. WordPress refuses first, because `capabilities.workflows.imageEditing` is false.
+- A qualified result requires a receipt from Codex's edit path that binds the operation, thread, turn and normalized input hash to exactly one image. The required upstream behavior is in [the upstream contracts](docs/upstream-contracts-2026-12-20.md).
+- Limits: one PNG, JPEG or WebP reference of up to 8 MiB, 4096 px per side and 12 million pixels, and 12 MiB requests and responses. Decoding needs the optional reviewed decoder (`CODEX_WP_IMAGE_PYTHON`).
+- The sidecar removes the turn's generated files after each request. WordPress binds a selected Codex reference to the original digest, actor and account revision after prompt-builder filters, including when editing is unavailable, and rechecks the native image ability permission and connector consumer approval. Stripped or replaced references are refused with zero ordinary generation calls. On WordPress 7.0 the native image ability uses a validation adapter because the Abilities API validation hook was introduced in 7.1.
+
 ### `POST /v1/session/clear`
 
 Purpose:
@@ -493,6 +593,14 @@ Suggested error codes:
 - `image_generation_unavailable`
 - `image_generation_failed`
 - `request_timeout`
+- `request_too_large`
+- `session_revision_mismatch`
+- `workspace_unavailable`
+- `workspace_generation_failed`
+- `invalid_json_output`
+- `image_edit_unavailable`
+- `image_edit_failed`
+- `invalid_reference`
 
 ## WordPress Plugin Specification
 

@@ -44,6 +44,25 @@ final class PendingConnectionRepository {
 	}
 
 	/**
+	 * Returns the pending login session as currently stored.
+	 *
+	 * Another request may have ended the login since this one first read it,
+	 * so this skips the request's user metadata cache.
+	 *
+	 * @param int $wp_user_id User ID.
+	 * @return array<string,mixed>|null
+	 */
+	public static function get_current_for_user( int $wp_user_id ): ?array {
+		if ( $wp_user_id <= 0 ) {
+			return null;
+		}
+
+		wp_cache_delete( $wp_user_id, 'user_meta' );
+
+		return self::get_for_user( $wp_user_id );
+	}
+
+	/**
 	 * Stores or updates the pending login session for a user.
 	 *
 	 * @param int                 $wp_user_id User ID.

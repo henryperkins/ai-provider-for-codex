@@ -96,6 +96,9 @@ if [[ "$mode" != core && "$AI_VERSION" == 1.6.0 ]]; then
         run env PATH="/codex:$PATH" SSL_CERT_FILE=/tmp/probe-tls/ca.crt python3 -I scripts/qualification/bridge.py
     fi
     run wp --path="$WP_PATH" --user=reviewer eval-file scripts/qualification/features.php
+    for workflow_group in baseline capabilities dispatch policy general site-read proposals surface image-edit privacy; do
+        run wp --path="$WP_PATH" --user=reviewer eval-file scripts/qualification/workflows.php "$workflow_group"
+    done
 fi
 
 if [[ "$mode" == zip || ( "$mode" == stack && "$version" == 7.2 && "$MCP_VERSION" == 0.7.4 && "$AI_VERSION" == 1.6.0 ) ]]; then

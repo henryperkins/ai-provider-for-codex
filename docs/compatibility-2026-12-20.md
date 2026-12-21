@@ -1,5 +1,9 @@
 # WordPress 7.2 compatibility, December 20, 2026
 
+> Historical record of the provider before the Workspace and image-editing
+> work. The [workflow qualification record](workflow-qualification-2026-12-20.md)
+> reports the current General Chat, Site Chat and Image Editing results.
+
 **This provider covers part of WordPress AI 1.6.0.** The supported
 generation paths work with inert responses on WordPress 7.2 and MCP Adapter
 0.7.4. The strict all-features check fails on five paths. Online verification

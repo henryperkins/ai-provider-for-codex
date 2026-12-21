@@ -111,6 +111,8 @@ php "$ROOT_DIR/scripts/test-request-log-writer.php" --legacy
 php "$ROOT_DIR/scripts/test-request-log-writer.php" --legacy-integration
 php "$ROOT_DIR/scripts/test-runtime-client.php"
 php "$ROOT_DIR/scripts/test-sdk-contracts.php"
+php "$ROOT_DIR/scripts/test-image-edit.php"
+php "$ROOT_DIR/scripts/test-workspace.php"
 
 node --input-type=module --check < "$ROOT_DIR/assets/connection-flow.js" >/dev/null
 node --input-type=module --check < "$ROOT_DIR/assets/connectors.js" >/dev/null
@@ -126,6 +128,9 @@ python3 "$ROOT_DIR/sidecar/scripts/test-image-generation.py"
 python3 "$ROOT_DIR/sidecar/scripts/test-generation-contract.py"
 python3 "$ROOT_DIR/sidecar/scripts/test-process-security.py"
 python3 "$ROOT_DIR/sidecar/scripts/test-tool-surface-probe.py"
+# Pillow-dependent normalization cases skip when the optional decoder is absent.
+python3 "$ROOT_DIR/sidecar/scripts/test-image-edit.py"
+python3 "$ROOT_DIR/sidecar/scripts/test-workspace.py"
 wp --path="$WP_PATH" eval-file "$ROOT_DIR/scripts/verify.php"
 
 # Opt in on a disposable site with Flavor Agent and AI Request Logging active.

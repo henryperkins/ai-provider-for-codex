@@ -9,6 +9,7 @@ declare( strict_types=1 );
 
 namespace AIProviderForCodex\REST;
 
+use AIProviderForCodex\Provider\ImageEditing;
 use AIProviderForCodex\Runtime\Client;
 use AIProviderForCodex\Runtime\RuntimeRequestException;
 use AIProviderForCodex\Runtime\Settings;
@@ -349,6 +350,23 @@ final class DiagnosticsController {
 				'value' => $version,
 			];
 		}
+
+		// Stored state only: generation and refinement are separate capabilities.
+		$image  = ImageEditing::status_for_user( get_current_user_id() );
+		$rows[] = [
+			'label' => __( 'Image generation (your account)', 'scriptorium-ai-provider-for-codex' ),
+			'value' => $image['generation'] ? __( 'Available', 'scriptorium-ai-provider-for-codex' ) : __( 'Not available', 'scriptorium-ai-provider-for-codex' ),
+		];
+		$rows[] = [
+			'label' => __( 'Image editing (your account)', 'scriptorium-ai-provider-for-codex' ),
+			'value' => $image['editing']
+				? __( 'Available', 'scriptorium-ai-provider-for-codex' )
+				: sprintf(
+					/* translators: %s: reason Codex cannot refine images for this account. */
+					__( 'Not available: %s', 'scriptorium-ai-provider-for-codex' ),
+					$image['editingMessage']
+				),
+		];
 
 		return $rows;
 	}

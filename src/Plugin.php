@@ -15,10 +15,12 @@ use AIProviderForCodex\Admin\ConnectorsIntegration;
 use AIProviderForCodex\Admin\SiteSettings;
 use AIProviderForCodex\Admin\UserConnectionPage;
 use AIProviderForCodex\Database\Installer;
+use AIProviderForCodex\Provider\ImageEditing;
 use AIProviderForCodex\Provider\ModelCatalogState;
 use AIProviderForCodex\REST\ConnectController;
 use AIProviderForCodex\REST\DiagnosticsController;
 use AIProviderForCodex\REST\StatusController;
+use AIProviderForCodex\Workspace\Integration;
 
 if ( ! defined( 'ABSPATH' ) ) {
 	exit;
@@ -63,6 +65,12 @@ final class Plugin {
 		add_filter( 'wpai_preferred_image_models', [ $this, 'filter_preferred_image_models' ] );
 		add_filter( 'wpai_preferred_vision_models', [ $this, 'filter_preferred_vision_models' ] );
 		add_filter( 'wpai_default_request_timeout', [ $this, 'filter_ai_plugin_default_request_timeout' ], 10, 2 );
+		add_filter( 'wp_ability_validate_input', [ ImageEditing::class, 'validate_ability_input' ], 10, 3 );
+		add_filter( 'wp_register_ability_args', [ ImageEditing::class, 'guard_legacy_ability_registration' ], PHP_INT_MAX, 2 );
+		add_filter( 'wpai_image_generation_prompt_builder', [ ImageEditing::class, 'bind_prompt_builder' ], PHP_INT_MAX, 3 );
+		add_filter( 'rest_dispatch_request', [ Integration::class, 'dispatch' ], 10, 4 );
+		add_action( 'admin_enqueue_scripts', [ Integration::class, 'begin_admin_availability_scope' ], 9 );
+		add_action( 'admin_enqueue_scripts', [ Integration::class, 'end_admin_availability_scope' ], 11 );
 
 		add_action( 'rest_api_init', [ ConnectController::class, 'register_routes' ] );
 		add_action( 'rest_api_init', [ StatusController::class, 'register_routes' ] );
