@@ -48,7 +48,9 @@ if ( in_array( $args[0] ?? '', [ 'bridge', 'bridge-workflows' ], true ) ) {
 	if ( ! getenv( 'CODEX_BRIDGE_TEST' ) ) {
 		throw new RuntimeException( 'The isolated sidecar fixture is required.' );
 	}
-	$model = 'gpt-5.5';
+	// Workspace runs on the default model, which has a code tool. The text and
+	// image phase keeps a model without one, so the real CLI serves both kinds.
+	$model = 'bridge-workflows' === $args[0] ? 'gpt-6.2-sol' : 'gpt-5.5';
 	// The scripted image service returns delivery.py's checksum-valid fixture C.
 	$png = 'iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR4nGPkUbJgYGBgYmBg2OP0CwAIeAJieHFEfQAAAABJRU5ErkJggg==';
 	return;

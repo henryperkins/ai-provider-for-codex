@@ -58,7 +58,7 @@ This design does not try to:
 - Phase 2 terminology cleanup is complete.
 - Active plugin code is runtime-only.
 - Schema version `6` stores account capabilities in connection snapshots so image generation can fail closed when unsupported.
-- Snapshots also carry version 2 workflow evidence (`capabilities.workflows`) that gates WordPress AI Workspace and image editing per user, per model and per CLI release. On stock Codex 0.179.0, `gpt-5.5` is the only qualified Workspace model, Workspace requires the administrator's model-default output policy, and image editing stays unavailable. Refresh after updating the plugin and sidecar to replace version 1 evidence. See the [workflow remediation record](docs/workflow-remediation-2026-12-21.md).
+- Snapshots also carry version 2 workflow evidence (`capabilities.workflows`) that gates WordPress AI Workspace and image editing per user, per model and per CLI release. Workspace is available for every text model the account lists. Replies follow the model's own limit unless an administrator requires the 16,384-token maximum, which stock Codex 0.179.0 cannot enforce. Image editing stays unavailable on that release. Refresh after updating the plugin and sidecar to replace version 1 evidence. See the [workflow remediation record](docs/workflow-remediation-2026-12-21.md).
 
 ## Core Design Decisions
 
@@ -326,14 +326,14 @@ Response:
     "namespaceTools": true,
     "webSearch": false
   },
-  "defaultModel": "gpt-5-codex",
+  "defaultModel": "gpt-6.2-sol",
   "models": [
     {
-      "id": "gpt-5-codex",
-      "displayName": "GPT-5 Codex",
-      "model": "gpt-5-codex",
-      "inputModalities": ["text"],
-      "supportedReasoningEfforts": ["minimal", "low", "medium", "high"],
+      "id": "gpt-6.2-sol",
+      "displayName": "GPT-6.2-Sol",
+      "model": "gpt-6.2-sol",
+      "inputModalities": ["text", "image"],
+      "supportedReasoningEfforts": ["low", "medium", "high", "xhigh", "max", "ultra"],
       "isDefault": true
     }
   ],
@@ -346,7 +346,7 @@ Notes:
 - `planType` may be `null` or an empty string.
 - WordPress treats this snapshot as the source of truth for displayed billing-plan information and clears stale local values when a fresh snapshot omits them.
 - WordPress treats `capabilities.imageGeneration === true` as the only signal that the synthetic `codex-image` model can be advertised for that user.
-- `capabilities.workflows` version 2 lists the models qualified for Workspace on the exact stable CLI release and whether image editing is verified. The sidecar requires the ChatGPT `userId` returned by `account/read` and the top-level `accountId` returned by `account/rateLimits/read`. It binds the random `sessionRevision` to a hash of both identifiers, rotates it on binding change or loss, and withholds evidence during pending login. WordPress rejects obsolete schema versions and expires the evidence after `validForSeconds` or connection expiry. Catalog membership alone never grants a workflow. [How it works](sidecar/HOW-IT-WORKS.md#workflow-qualification) describes every field.
+- `capabilities.workflows` version 2 lists the account's text models, which can all serve Workspace, and whether image editing is verified. The sidecar requires the ChatGPT `userId` returned by `account/read` and the top-level `accountId` returned by `account/rateLimits/read`. It binds the random `sessionRevision` to a hash of both identifiers, rotates it on binding change or loss, and withholds evidence during pending login. WordPress rejects obsolete schema versions and expires the evidence after `validForSeconds` or connection expiry. A model list without this evidence never grants a workflow. [How it works](sidecar/HOW-IT-WORKS.md#workflow-qualification) describes every field.
 - If this route returns `409 auth_required`, WordPress clears the local connection state and prompts the user to reconnect.
 
 ### `POST /v1/responses/text`
@@ -360,7 +360,7 @@ Request:
 ```json
 {
   "wpUserId": 123,
-  "model": "gpt-5-codex",
+  "model": "gpt-6.2-sol",
   "input": "Write a short release note.",
   "systemInstruction": "Be concise.",
   "reasoningEffort": "medium",
@@ -374,7 +374,7 @@ Response:
 ```json
 {
   "requestId": "req_123",
-  "model": "gpt-5-codex",
+  "model": "gpt-6.2-sol",
   "outputText": "Added a local Codex runtime and simplified the provider flow.",
   "structuredOutput": null,
   "finishReason": "stop",
@@ -464,7 +464,7 @@ Request (contract version 1):
   "scope": "site",
   "outputPolicy": "model_default",
   "timeoutMs": 120000,
-  "model": "gpt-5.5",
+  "model": "gpt-6.2-sol",
   "input": "USER: What is this site called?",
   "systemInstruction": "...",
   "responseFormat": { "type": "json_schema", "schema": { "...": "..." } }
@@ -477,7 +477,7 @@ Response:
 {
   "contractVersion": 1,
   "requestId": "4f1c2d0e-8a51-4c3e-9d0a-2b7e6f1a9c55",
-  "model": "gpt-5.5",
+  "model": "gpt-6.2-sol",
   "scope": "site",
   "outputPolicy": "model_default",
   "outputText": "{\"name\":\"wpab__ai__get-site-info\",\"arguments\":\"{}\",\"text\":\"\"}",
@@ -492,8 +492,8 @@ Response:
 
 Notes:
 
-- Qualified Workspace text models require explicit wire evidence of an empty native tool list. The sidecar accepts unset or `direct` tool mode metadata for the qualified model on 0.179.0, sets `tool_mode: direct` in the restricted catalog, and rejects Code Mode before starting a thread. For Site rounds the decision schema travels as `outputSchema`. Its name enumeration includes the empty string for an answer and the declared function names for tool calls. WordPress validates each decision and dispatches any ability itself. General rounds cannot carry `responseFormat`.
-- The round is refused before inference with `409 workspace_unavailable` for a model that is unqualified for the installed release or missing from the account. It is also refused for a `required` policy (which carries `maxOutputTokens`) that the release cannot enforce. A changed account binding returns `409 session_revision_mismatch`.
+- The model keeps the tool mode Codex reports, as in text generation. A Code Mode model can therefore run its `exec` tool while it reads site content. For Site rounds the decision schema travels as `outputSchema`. Its name enumeration includes the empty string for an answer and the declared function names for tool calls. WordPress validates each decision and dispatches any ability itself. General rounds cannot carry `responseFormat`.
+- The round is refused before inference with `409 workspace_unavailable` for a model missing from the account or a CLI that is not an identified stable release. It is also refused for a `required` policy (which carries `maxOutputTokens`) that the release cannot enforce. A changed account binding returns `409 session_revision_mismatch`.
 - The body limit is 8 MiB with one exact `Content-Length`. The 1 MiB input limit counts UTF-8 bytes of the final `input` string including role prefixes and separators. The output limit is 256 KiB and `timeoutMs` is at most 300,000. For `request_too_large`, HTTP 413 indicates oversized input and HTTP 502 indicates oversized output. A separate `response_too_large` failure concerns the HTTP response.
 - A busy conversation returns HTTP 409 with `workspace_conversation_busy`. WordPress holds a per-site, per-conversation advisory lock through the scope check and controller save, including provider fallback. A first-round size refusal leaves the history and any pending follow-up available for retry. Later rounds preserve tool outcomes. Compacted search and read results retain the upstream retrieval summary and untrusted provenance.
 - WordPress keeps conversation scope fixed, including when evidence is absent or a different provider is selected. Before submission and after the response it re-resolves the current actor, connection revision, selected model, effective output policy and maximum, Workspace permission and connector approval. The local connection mutation lock serializes the final link comparison and database writes with disconnect and stale authentication cleanup. An opaque user-meta epoch detects a concurrent disconnect even when the previous local link was absent.
@@ -657,7 +657,7 @@ Models section fields:
 
 - `Fallback models`
 - one model per line
-- default list begins with `gpt-5-codex`
+- default list is `gpt-6.2-sol`
 
 Optional advanced fields:
 
@@ -907,6 +907,7 @@ Model catalog behavior:
 - user snapshot models are preferred when available
 - configured fallback models are used before a user is linked
 - user-selected model remains a user meta preference
+- WordPress AI's preference lists name Codex only for a user with a linked account, so another connected provider can answer visitors and everyone else
 
 This preserves a familiar provider experience while supporting live per-user model discovery.
 

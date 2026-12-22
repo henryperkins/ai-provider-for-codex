@@ -10,6 +10,7 @@ declare( strict_types=1 );
 namespace AIProviderForCodex;
 
 use AIProviderForCodex\Auth\ConnectionRefreshScheduler;
+use AIProviderForCodex\Auth\ConnectionRepository;
 use AIProviderForCodex\Admin\ConnectorApprovalIntegration;
 use AIProviderForCodex\Admin\ConnectorsIntegration;
 use AIProviderForCodex\Admin\SiteSettings;
@@ -89,20 +90,13 @@ final class Plugin {
 	}
 
 	/**
-	 * Prepends the current Codex text model to WordPress/ai's preferred list.
+	 * Prepends a linked user's Codex text model to WordPress/ai's preferred list.
 	 *
 	 * @param array<int,array{string,string}> $models Preferred provider/model pairs.
 	 * @return array<int,array{string,string}>
 	 */
 	public function filter_preferred_text_models( array $models ): array {
-		$catalog  = ModelCatalogState::get_effective_catalog();
-		$model_id = $catalog['selected_text_model'];
-
-		if ( '' !== $model_id ) {
-			array_unshift( $models, [ 'codex', $model_id ] );
-		}
-
-		return $models;
+		return self::prefer_text_model( $models );
 	}
 
 	/**
@@ -149,14 +143,33 @@ final class Plugin {
 	}
 
 	/**
-	 * Prepends the current Codex text model to WordPress/ai's preferred vision list.
+	 * Prepends a linked user's Codex text model to WordPress/ai's preferred vision list.
 	 *
 	 * @param array<int,array{string,string}> $models Preferred provider/model pairs.
 	 * @return array<int,array{string,string}>
 	 */
 	public function filter_preferred_vision_models( array $models ): array {
-		$catalog  = ModelCatalogState::get_effective_catalog();
-		$model_id = $catalog['selected_text_model'];
+		return self::prefer_text_model( $models );
+	}
+
+	/**
+	 * Puts the selected Codex text model first for a user with a linked account.
+	 *
+	 * Codex refuses everyone else, including visitors who leave a comment. The
+	 * first available preference answers, so offering Codex to them would stop
+	 * the site's other providers from answering.
+	 *
+	 * @param array<int,array{string,string}> $models Preferred provider/model pairs.
+	 * @return array<int,array{string,string}>
+	 */
+	private static function prefer_text_model( array $models ): array {
+		$wp_user_id = get_current_user_id();
+
+		if ( $wp_user_id <= 0 || null === ConnectionRepository::get_for_user( $wp_user_id ) ) {
+			return $models;
+		}
+
+		$model_id = ModelCatalogState::get_effective_catalog( $wp_user_id )['selected_text_model'];
 
 		if ( '' !== $model_id ) {
 			array_unshift( $models, [ 'codex', $model_id ] );

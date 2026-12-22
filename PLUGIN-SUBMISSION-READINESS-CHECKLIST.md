@@ -9,7 +9,7 @@ Compatibility references refreshed on 2026-12-20
 
 ## Current Status Summary
 
-- `[pass]` Header version and readme stable tag both say `2.1.6`. The [2.1.4 qualification](./docs/release-qualification-2.1.4.md) and [December compatibility assessment](./docs/compatibility-2026-12-20.md) describe earlier artifacts.
+- `[pass]` Header version and readme stable tag both say `2.1.7`. The [2.1.4 qualification](./docs/release-qualification-2.1.4.md) and [December compatibility assessment](./docs/compatibility-2026-12-20.md) describe earlier artifacts.
 - `[pass]` `Requires at least` and `Requires PHP` are aligned between the main plugin file and `readme.txt`
 - `[pass]` Local verification script currently passes
 - `[pass]` Plugin Check has been run locally against the release-style file set and currently reports no findings
@@ -57,8 +57,8 @@ Repo notes:
 
 Repo notes:
 
-- `Version: 2.1.6` in [`scriptorium-ai-provider-for-codex.php`](./scriptorium-ai-provider-for-codex.php)
-- `Stable tag: 2.1.6` in [`readme.txt`](./readme.txt)
+- `Version: 2.1.7` in [`scriptorium-ai-provider-for-codex.php`](./scriptorium-ai-provider-for-codex.php)
+- `Stable tag: 2.1.7` in [`readme.txt`](./readme.txt)
 - `Text Domain: scriptorium-ai-provider-for-codex` in [`scriptorium-ai-provider-for-codex.php`](./scriptorium-ai-provider-for-codex.php)
 - `Requires at least: 7.0` in [`scriptorium-ai-provider-for-codex.php`](./scriptorium-ai-provider-for-codex.php)
 - `Requires PHP: 7.4` in [`scriptorium-ai-provider-for-codex.php`](./scriptorium-ai-provider-for-codex.php)

@@ -1387,6 +1387,15 @@ try {
 				! is_wp_error( $explicit_round ) && 'fixture-capped' === $explicit_round->model_id(),
 				'Explicit Codex developer model selection is preserved.'
 			);
+			// The settings screen can save a provider and leave the model on default.
+			update_option( 'wpai_feature_ai-workspace_field_developer', array( 'provider' => 'codex', 'model' => '' ) );
+			foreach ( array( 'site', 'general' ) as $provider_only_scope ) {
+				$provider_only_round = Policy::resolve( $policy_user, $provider_only_scope );
+				$workflow_check(
+					! is_wp_error( $provider_only_round ) && 'fixture-capped' === $provider_only_round->model_id(),
+					"Choosing Codex without a model serves {$provider_only_scope} chat with the user's own model."
+				);
+			}
 			update_option( 'wpai_feature_ai-workspace_field_developer', array( 'provider' => 'other', 'model' => 'fixture-capped' ) );
 			$foreign_round = Policy::resolve( $policy_user, 'site' );
 			$workflow_check(
@@ -1598,11 +1607,10 @@ try {
 		update_option( Settings::OPTION_WORKSPACE_OUTPUT_POLICY, Settings::WORKSPACE_OUTPUT_POLICY_MODEL_DEFAULT );
 		$default_notice = Policy::describe_output_policy( $policy_user );
 		$workflow_check(
-			! empty( $default_notice['show'] )
+			false === $default_notice['show']
 			&& true === $default_notice['available']
-			&& 'model_default' === $default_notice['policy']
-			&& false !== strpos( $default_notice['message'], 'The 16,384-token maximum will not be enforced.' ),
-			'The Workspace screen shows the opted-in model-default warning.'
+			&& 'model_default' === $default_notice['policy'],
+			'The Workspace screen needs no notice for the default policy.'
 		);
 
 		remove_filter( 'codex_provider_request_log_sink', $policy_sink, 10 );

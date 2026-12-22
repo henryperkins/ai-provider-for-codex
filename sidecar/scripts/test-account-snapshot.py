@@ -84,7 +84,7 @@ class AccountSnapshotTest(unittest.TestCase):
             ]
             return state.account_snapshot(123)
 
-    def test_snapshot_publishes_qualified_workflow_capabilities_and_opaque_revision(self):
+    def test_snapshot_publishes_workflow_capabilities_and_opaque_revision(self):
         account = {"account": {"type": "chatgpt", "email": "test@example.test", "planType": "plus",
                                "workspaceName": "Fixture Workspace"}, "userId": "user-a"}
         state = main.RuntimeState()
@@ -99,7 +99,7 @@ class AccountSnapshotTest(unittest.TestCase):
         self.assertTrue(workflows["text"]["gpt-5.5"]["workspace"])
         self.assertTrue(workflows["text"]["gpt-5.5"]["decisions"])
         self.assertFalse(workflows["text"]["gpt-5.5"]["hardMaxOutputTokens"])
-        self.assertNotIn("unknown-model", workflows["text"])
+        self.assertEqual(workflows["text"]["unknown-model"], workflows["text"]["gpt-5.5"])
         self.assertFalse(workflows["imageEditing"])
         self.assertIsNone(workflows["imageModel"])
         self.assertNotIn("test@example.test", workflows["sessionRevision"])
@@ -183,13 +183,16 @@ class AccountSnapshotTest(unittest.TestCase):
         self.assertFalse((self.codex_home / "auth.json").exists())
         self.assertNotEqual(state._login_sessions["auth_pending"]["status"], "pending")
 
-    def test_workspace_snapshot_advertises_only_the_direct_qualified_model(self):
+    def test_workspace_snapshot_advertises_every_model_the_account_lists(self):
         account = {"account": {"type": "chatgpt", "email": "test@example.test", "planType": "plus"},
                    "userId": "user-a"}
-        models = [{"id": model, "model": model} for model in ("gpt-5.5", "gpt-6-astra", "gpt-5.6-luna", "codex-auto-review")]
-        with mock.patch.object(main, "codex_cli_version", return_value="0.179.0"):
-            snapshot = self._snapshot(main.RuntimeState(), account, models=models)
-        self.assertEqual(set(snapshot["capabilities"]["workflows"]["text"]), {"gpt-5.5"})
+        listed = ["gpt-6.2-sol", "gpt-6-astra", "gpt-5.5"]
+        for cli in ("0.179.0", "0.180.0"):
+            with self.subTest(cli=cli), mock.patch.object(main, "codex_cli_version", return_value=cli):
+                snapshot = self._snapshot(main.RuntimeState(), account, models=[{"id": m, "model": m} for m in listed])
+                text = snapshot["capabilities"]["workflows"]["text"]
+                self.assertEqual(list(text), listed)
+                self.assertTrue(all(facts["workspace"] and facts["decisions"] for facts in text.values()))
 
     def test_unverified_binding_or_unknown_cli_withholds_workflows(self):
         api_key_account = {"account": {"type": "apiKey"}}
@@ -199,10 +202,16 @@ class AccountSnapshotTest(unittest.TestCase):
         self.assertNotIn("workflows", snapshot["capabilities"])
 
         chatgpt_account = {"account": {"type": "chatgpt", "email": "test@example.test", "planType": "plus"}, "userId": "user-a"}
-        with mock.patch.object(main, "codex_cli_version", return_value="9.9.9"):
+        with mock.patch.object(main, "codex_cli_version", return_value=None):
             snapshot = self._snapshot(state, chatgpt_account)
+        self.assertNotIn("workflows", snapshot["capabilities"])
+
+    def test_untested_stable_cli_keeps_workspace_and_withholds_image_editing(self):
+        account = {"account": {"type": "chatgpt", "email": "test@example.test", "planType": "plus"}, "userId": "user-a"}
+        with mock.patch.object(main, "codex_cli_version", return_value="9.9.9"):
+            snapshot = self._snapshot(main.RuntimeState(), account)
         workflows = snapshot["capabilities"]["workflows"]
-        self.assertEqual(workflows["text"], {})
+        self.assertTrue(workflows["text"]["gpt-5.5"]["workspace"])
         self.assertFalse(workflows["imageEditing"])
         self.assertIsNone(workflows["imageModel"])
 

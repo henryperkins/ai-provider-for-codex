@@ -33,7 +33,7 @@ WordPress AI Client provider plugin for Codex text models, capability-gated Code
 ## Current Status
 
 - [WordPress 7.2 compatibility](docs/compatibility-2026-12-20.md) covers AI 1.6.0 and MCP Adapter 0.7.4, with 0.7.3 retained for comparison. The [CLI and SDK review](docs/compatibility-2026-12-20.md#codex-01790-cli-and-sdks) explains the available Codex interfaces. Online verification now resolves the latest stable CLI. The last verified reference is 0.179.0.
-- The [workflow qualification record](docs/workflow-qualification-2026-12-20.md) and [remediation record](docs/workflow-remediation-2026-12-21.md) report General Chat, Site Chat and Image Editing separately. On stock Codex 0.179.0, Workspace is qualified for `gpt-5.5` when the linked account reports that model and a verified account/workspace identity. Choose the model-default output policy explicitly because the stock app-server cannot enforce the 16,384-token maximum. Refresh the connection after upgrading the plugin and sidecar to obtain version 2 workflow evidence. Image editing stays withheld until the edit-only operation is verified. Speech and embeddings remain unsupported. The [upstream contracts](docs/upstream-contracts-2026-12-20.md) specify the missing Codex and WordPress AI changes.
+- The [workflow qualification record](docs/workflow-qualification-2026-12-20.md) and [remediation record](docs/workflow-remediation-2026-12-21.md) report General Chat, Site Chat and Image Editing separately. They cover 2.1.6, which limited Workspace to `gpt-5.5`. Workspace now runs on any text model the linked account reports, once its account/workspace identity is verified. Replies follow the model's own limit; the stock app-server cannot enforce the optional 16,384-token maximum. Refresh the connection after upgrading the plugin and sidecar to obtain version 2 workflow evidence. Image editing stays withheld until the edit-only operation is verified. Speech and embeddings remain unsupported. The [upstream contracts](docs/upstream-contracts-2026-12-20.md) specify the missing Codex and WordPress AI changes.
 - v2.1.2 completed the eight-configuration local qualification matrix against the audited WordPress AI 1.4.0, MCP Adapter 0.7.0 and PHP AI Client 1.5.0 targets, with Codex stable 0.162.1. See the [retained findings and qualification report](docs/upstream-remediation-2026-10-11.md).
 - Intended-host device-code authentication, forced refresh and one WordPress text generation succeeded, with a persisted success log. Live image generation, complete production error/de-duplication coverage and reboot recovery remain unverified; the logging bridge remains.
 - Phase 1 functional cutover to the localhost runtime is complete.
@@ -126,7 +126,12 @@ supplies no SDK timeout. Consumers requesting a long generation should supply a
 matching timeout. A separate SDK connection timeout has no portable WordPress
 HTTP mapping. JSON output without a schema uses a JSON-only instruction and
 validates the returned text; invalid output fails instead of being accepted as
-plain text.
+plain text. Codex always asks OpenAI for strict output, so the provider sets
+`additionalProperties` to `false` on schema objects whose caller left it out.
+
+Codex answers only users with a linked account. The provider adds Codex to
+WordPress AI's text, vision and image preferences for those users alone, so
+another connected provider can answer visitors and everyone else.
 
 ## Automated Sidecar Setup
 

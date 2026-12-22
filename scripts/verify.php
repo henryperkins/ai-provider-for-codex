@@ -134,6 +134,7 @@ require_once ABSPATH . 'wp-admin/includes/user.php';
 			Settings::OPTION_RUNTIME_BASE_URL              => get_option( Settings::OPTION_RUNTIME_BASE_URL, null ),
 			Settings::OPTION_RUNTIME_BEARER                => get_option( Settings::OPTION_RUNTIME_BEARER, null ),
 			Settings::OPTION_ALLOWED_MODELS                => get_option( Settings::OPTION_ALLOWED_MODELS, null ),
+			Settings::OPTION_WORKSPACE_OUTPUT_POLICY       => get_option( Settings::OPTION_WORKSPACE_OUTPUT_POLICY, null ),
 			'codex_provider_connector_self_approval_seeded' => get_option( 'codex_provider_connector_self_approval_seeded', null ),
 			'wpai_features_enabled'                        => get_option( 'wpai_features_enabled', null ),
 			'wpai_feature_connector-approval_enabled'      => get_option( 'wpai_feature_connector-approval_enabled', null ),
@@ -199,6 +200,17 @@ require_once ABSPATH . 'wp-admin/includes/user.php';
 			'Allowed-model sanitizer did not normalize textarea input.'
 		);
 		$codex_provider_assert(
+			'gpt-6.2-sol' === Settings::sanitize_allowed_models( " \n, " ),
+			'An emptied fallback list should offer only gpt-6.2-sol, with no retired models.'
+		);
+		delete_option( Settings::OPTION_WORKSPACE_OUTPUT_POLICY );
+		$codex_provider_assert(
+			'model_default' === Settings::get_workspace_output_policy()
+				&& 'model_default' === Settings::sanitize_workspace_output_policy( 'unknown' )
+				&& 'required' === Settings::sanitize_workspace_output_policy( ' Required ' ),
+			'Workspace should use the Codex model default unless an administrator requires the output maximum.'
+		);
+		$codex_provider_assert(
 			'stored%20token' === Settings::sanitize_bearer_token( 'Bearer "stored%20token"' ),
 			'Runtime bearer token sanitizer should strip surrounding quotes and any pasted Bearer prefix.'
 		);
@@ -213,6 +225,10 @@ require_once ABSPATH . 'wp-admin/includes/user.php';
 		unset( $_ENV['CODEX_WP_BEARER_TOKEN'] );
 
 		SiteSettings::register_settings();
+		$codex_provider_assert(
+			'model_default' === get_option( Settings::OPTION_WORKSPACE_OUTPUT_POLICY ),
+			'The registered Workspace output policy default should match the one Workspace uses.'
+		);
 		update_option(
 			Settings::OPTION_ALLOWED_MODELS,
 			Settings::sanitize_allowed_models( $codex_provider_temporary_fallback_a . "\n" . $codex_provider_temporary_fallback_b )
@@ -415,6 +431,35 @@ require_once ABSPATH . 'wp-admin/includes/user.php';
 			$codex_provider_assert(
 				[ [ 'codex', $codex_provider_temporary_model_a ] ] === $codex_provider_preferred_vision_models,
 				'wpai_preferred_vision_models should prefer the selected Codex text model for vision workflows.'
+			);
+			// Codex refuses people without a linked account, such as someone leaving
+			// a comment. Offering it to them stops every other provider answering.
+			$codex_provider_other_models   = [ [ 'google', 'fixture-other-model' ] ];
+			$codex_provider_unlinked_user  = wp_insert_user(
+				[
+					'user_login' => 'codexunlinked' . strtolower( wp_generate_password( 10, false, false ) ),
+					'user_pass'  => wp_generate_password( 20, true, true ),
+					'role'       => 'subscriber',
+				]
+			);
+			$codex_provider_assert( ! is_wp_error( $codex_provider_unlinked_user ), 'Could not create an unlinked verification user.' );
+			try {
+				foreach ( [ 0 => 'Signed-out visitors', (int) $codex_provider_unlinked_user => 'Users without a linked account' ] as $codex_provider_visitor_id => $codex_provider_visitor ) {
+					wp_set_current_user( $codex_provider_visitor_id );
+					foreach ( [ 'text', 'vision', 'image' ] as $codex_provider_kind ) {
+						$codex_provider_assert(
+							$codex_provider_other_models === ( new \AIProviderForCodex\Plugin() )->{"filter_preferred_{$codex_provider_kind}_models"}( $codex_provider_other_models ),
+							"{$codex_provider_visitor} must not be offered Codex for {$codex_provider_kind} requests."
+						);
+					}
+				}
+			} finally {
+				wp_set_current_user( $codex_provider_temporary_user_id );
+				wp_delete_user( (int) $codex_provider_unlinked_user );
+			}
+			$codex_provider_assert(
+				array_merge( [ [ 'codex', $codex_provider_temporary_model_a ] ], $codex_provider_other_models ) === ( new \AIProviderForCodex\Plugin() )->filter_preferred_text_models( $codex_provider_other_models ),
+				'Linked users should still get Codex first, followed by the other providers.'
 			);
 			$codex_provider_filtered_image_models = apply_filters( 'wpai_preferred_image_models', [] );
 			$codex_provider_assert(
@@ -3083,7 +3128,7 @@ require_once ABSPATH . 'wp-admin/includes/user.php';
 							[
 								'ok'      => false,
 								'service' => 'codex-wp-sidecar',
-								'version' => '2.1.6',
+								'version' => '2.1.7',
 								'checks'  => [
 									[ 'id' => 'codex_cli', 'label' => 'Codex CLI', 'status' => 'fail', 'detail' => 'codex not found' ],
 									[ 'id' => 'python_version', 'label' => 'Python runtime', 'status' => 'pass', 'detail' => 'Python 3.11.6' ],
@@ -3118,7 +3163,7 @@ require_once ABSPATH . 'wp-admin/includes/user.php';
 							[
 								'ok'      => false,
 								'service' => 'codex-wp-sidecar',
-								'version' => '2.1.6',
+								'version' => '2.1.7',
 								'checks'  => [
 									[ 'id' => 'user_config_overrides', 'label' => 'No per-user Codex configuration', 'status' => 'warn', 'detail' => '/var/lib/codex-wp/users/3/config.toml' ],
 									[ 'id' => 'python_version', 'label' => 'Python runtime', 'status' => 'pass', 'detail' => 'Python 3.11.6' ],

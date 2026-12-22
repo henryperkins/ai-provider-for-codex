@@ -4,7 +4,7 @@ Tags: ai, codex, wordpress-ai-client
 Requires at least: 7.0
 Tested up to: 7.2
 Requires PHP: 7.4
-Stable tag: 2.1.6
+Stable tag: 2.1.7
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -16,7 +16,7 @@ Scriptorium AI Provider for Codex adds a `codex` provider to the WordPress AI Cl
 
 Text models accept image inputs for tasks such as alt text. The separate `codex-image` model becomes available only when the connected user's runtime reports image-generation support. It generates images from text. Editing a reference image is implemented but stays unavailable until a Codex release provides a verified edit-only operation, so image refinement is refused without falling back to a new generation. Masks and variations are not supported.
 
-With WordPress AI 1.6, Codex supports language-model content classification and can serve AI Workspace chat. General Chat holds a multi-turn conversation without site access. Site Chat reads permitted site content through the WordPress abilities that Workspace admits for the current user, and every proposed change waits for that user's approval in WordPress. On stock Codex 0.179.0, Workspace requires the gpt-5.5 model and verified evidence from the user's linked ChatGPT account and workspace. Refresh the connection after updating both the plugin and sidecar to obtain version 2 workflow evidence. WordPress AI expects a 16,384-token output maximum per model round, which Codex 0.179.0 cannot enforce, so Workspace stays off until an administrator chooses the Codex model default output policy. Text to speech and embedding-based classification remain unavailable.
+With WordPress AI 1.6, Codex supports language-model content classification and can serve AI Workspace chat. General Chat holds a multi-turn conversation without site access. Site Chat reads permitted site content through the WordPress abilities that Workspace admits for the current user, and every proposed change waits for that user's approval in WordPress. Workspace runs on any text model listed for the user's linked ChatGPT account. Refresh the connection after updating both the plugin and sidecar to obtain version 2 workflow evidence. Replies follow the Codex model's own limit. An administrator can require WordPress AI's maximum of 16,384 tokens per model round, but Codex 0.179.0 cannot enforce it, so Workspace is then unavailable. Text to speech and embedding-based classification remain unavailable.
 
 This plugin is intended for self-managed environments that can run a local service. It is not intended for shared hosting or managed hosts that cannot run background processes.
 
@@ -145,6 +145,17 @@ The sidecar is designed for localhost-only communication between WordPress and t
 Support is limited to documented, self-managed environments that can run the local sidecar runtime and the `codex` CLI on the same host as WordPress.
 
 == Changelog ==
+
+= 2.1.7 =
+* Run AI Workspace on any text model the linked ChatGPT account lists, not only gpt-5.5. Code Mode models such as gpt-6.2-sol can run scripts in Codex's code tool while they answer; WordPress still performs every site action and asks for approval of proposed changes.
+* Accept Workspace replies in which Codex writes a short lead-in before its answer.
+* Send Workspace requests to the configured runtime address, like other Codex requests. Image editing still requires a loopback address.
+* Fix Workspace refusing every message when Codex was chosen as its provider and the model was left on default. It now uses the model you selected for Codex.
+* Follow the Codex model's own output limit in Workspace by default. Requiring WordPress AI's 16,384-token maximum keeps Workspace unavailable on Codex 0.179.0, which cannot enforce it.
+* Make gpt-6.2-sol the built-in fallback model and remove retired models from the fallback list.
+* Offer Codex to WordPress AI only for users with a linked account, so the site's other AI providers can answer everyone else. Automatic comment moderation now works for visitors who comment.
+* Fix WordPress AI's Content Gap Suggestions. OpenAI refused the request because its JSON schema did not rule out extra properties.
+* Update the plugin and bundled sidecar together, then refresh account status.
 
 = 2.1.6 =
 * Add capability-gated General and Site chat for WordPress AI 1.6. Site chat uses reviewed WordPress abilities and requires approval for proposed changes. Stock Codex 0.179.0 supports Workspace on account-listed gpt-5.5 with the model-default output policy explicitly selected by an administrator.

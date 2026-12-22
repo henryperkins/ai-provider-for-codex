@@ -27,8 +27,8 @@ if ( ! defined( 'ABSPATH' ) ) {
  */
 final class WorkflowCapabilities {
 
-	// Earlier evidence did not verify a stable workspace identity or a direct,
-	// tool-free model. It cannot authorize the revised workflow contract.
+	// Earlier evidence did not verify a stable workspace identity, so it cannot
+	// authorize a workflow.
 	public const VERSION = 2;
 
 	public const MAX_VALIDITY_SECONDS = 7200;

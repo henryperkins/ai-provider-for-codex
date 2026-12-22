@@ -51,12 +51,6 @@ CHILD_STDERR_LINE_LIMIT = 240
 QUALIFIED_CODEX_VERSION = "0.179.0"
 WORKFLOW_CAPABILITIES_VERSION = 2
 WORKFLOW_VALID_FOR_SECONDS = 7200
-# Models that completed both Workspace scope contracts with an explicitly empty
-# native tool list in the offline bridge. The broader observational probe also
-# covers Code Mode models, which must not acquire Workspace capabilities.
-QUALIFIED_WORKSPACE_MODELS: dict[str, frozenset[str]] = {
-    "0.179.0": frozenset({"gpt-5.5"}),
-}
 # Models for which the installed app-server can carry an enforced output
 # maximum through the submitted turn. Stock 0.179.0 has no such contract.
 QUALIFIED_HARD_MAX_OUTPUT_MODELS: dict[str, frozenset[str]] = {}
@@ -84,6 +78,9 @@ WORKSPACE_ALLOWED_ITEM_TYPES = frozenset({
     "reasoning",
     "userMessage",
 })
+# A model's code tool can make these calls by itself. They only list MCP
+# servers, and this service configures none.
+WORKSPACE_LISTING_TOOLS = frozenset({"list_mcp_resources", "list_mcp_resource_templates"})
 SESSION_RECORD_FILE = ".wp-session.json"
 # Codex saves every image turn under CODEX_HOME/generated_images/<thread id>/
 # and reports that file as savedPath; no 0.179.0 setting turns this off. An
@@ -162,9 +159,7 @@ class HttpError(RuntimeError):
         self.data = data
 
 
-def write_generation_catalog(
-    home: Path, path: Path, *, binary: str, bundled: bool, timeout: float, workspace_model: str | None = None
-) -> frozenset[str]:
+def write_generation_catalog(home: Path, path: Path, *, binary: str, bundled: bool, timeout: float) -> frozenset[str]:
     """Retain the user's model metadata without model-selected tool opt-ins."""
     # The CLI, using this user's scoped environment, owns account routing and
     # refresh. Diagnostics must never ask for an account's live catalog.
@@ -187,16 +182,6 @@ def write_generation_catalog(
             if not slug or slug != model["slug"] or slug in slugs:
                 raise ValueError("invalid model")
             slugs.add(slug)
-            if slug == workspace_model:
-                # Stock 0.179.0 serializes the optional ToolMode as an absent
-                # field when unset. Force the qualified model into the explicit
-                # Direct variant, and refuse a catalog which requests Code Mode.
-                if model.get("tool_mode") not in (None, "direct"):
-                    raise HttpError(
-                        "workspace_unavailable", "The selected model has no verified direct Workspace tool surface.",
-                        HTTPStatus.CONFLICT,
-                    )
-                model["tool_mode"] = "direct"
             # Codex 0.179.0 selects these from ModelInfo. The legacy
             # stable_environment_tools and tool_search switches are no-ops.
             model["apply_patch_tool_type"] = None
@@ -204,11 +189,6 @@ def write_generation_catalog(
             # A model can opt into messaging and new tools even with the
             # corresponding global feature off. This service has no UI for them.
             model["experimental_supported_tools"] = []
-        if workspace_model is not None and workspace_model not in slugs:
-            raise HttpError(
-                "workspace_unavailable", "The selected Workspace model is absent from the restricted catalog.",
-                HTTPStatus.CONFLICT,
-            )
         with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="utf-8") as stream:
             json.dump(catalog, stream, allow_nan=False)
         return frozenset(slugs)
@@ -224,13 +204,12 @@ def write_generation_catalog(
 class JsonRpcSession:
     def __init__(
         self, codex_home: Path, *, catalog: Literal["generation", "diagnostic"] | None = None,
-        private: bool = False, binary: str | None = None, workspace_model: str | None = None,
+        private: bool = False, binary: str | None = None,
     ) -> None:
         self._codex_home = codex_home
         self._catalog = catalog
         self._private = private
         self._binary = binary
-        self._workspace_model = workspace_model
         self._catalog_models: frozenset[str] = frozenset()
         self._catalog_dir: tempfile.TemporaryDirectory[str] | None = None
         self._proc: subprocess.Popen[str] | None = None
@@ -270,7 +249,6 @@ class JsonRpcSession:
             self._catalog_models = write_generation_catalog(
                 self._codex_home, catalog_path, binary=command[0],
                 bundled=self._catalog == "diagnostic", timeout=timeout,
-                workspace_model=self._workspace_model,
             )
             command.extend(["--config", "model_catalog_json=" + json.dumps(str(catalog_path), ensure_ascii=False)])
 
@@ -298,7 +276,7 @@ class JsonRpcSession:
             {
                 "clientInfo": {
                     "name": "codex-wp-sidecar",
-                    "version": "2.1.6",
+                    "version": "2.1.7",
                 },
                 "capabilities": {
                     # The empty thread environment list is an experimental
@@ -601,12 +579,6 @@ def codex_cli_version(binary: str | None = None) -> str | None:
     return None
 
 
-def workspace_model_qualified(cli_version: str | None, model: str | None) -> bool:
-    if not cli_version or not model:
-        return False
-    return model in QUALIFIED_WORKSPACE_MODELS.get(cli_version, frozenset())
-
-
 def model_supports_hard_max_output_tokens(cli_version: str | None, model: str | None) -> bool:
     if not cli_version or not model:
         return False
@@ -634,21 +606,19 @@ def build_workflow_capabilities(
     models_payload: Any,
     image_generation: bool,
 ) -> dict[str, Any] | None:
-    """Builds the versioned workflow qualification object for one account.
+    """Builds the versioned workflow capability object for one account.
 
-    Only an exact CLI release with an explicit model qualification grants a
-    text workflow. Image editing stays withheld until an edit-only runtime
-    contract is qualified.
+    Every text model the account reports can serve Workspace. Image editing
+    stays withheld until an edit-only runtime contract is qualified.
     """
     if not cli_version or not session_revision:
         return None
-    qualified = QUALIFIED_WORKSPACE_MODELS.get(cli_version, frozenset())
     text: dict[str, dict[str, bool]] = {}
     for model in normalize_models_payload(models_payload):
         if not isinstance(model, dict):
             continue
         model_id = optional_string(model.get("id")) or optional_string(model.get("model"))
-        if not model_id or model_id not in qualified:
+        if not model_id:
             continue
         text[model_id] = {
             "workspace": True,
@@ -865,7 +835,7 @@ def run_diagnostics() -> dict[str, Any]:
 
 
 def _server_identity() -> dict[str, Any]:
-    return {"service": "codex-wp-sidecar", "version": "2.1.6"}
+    return {"service": "codex-wp-sidecar", "version": "2.1.7"}
 
 
 def ensure_storage_root() -> None:
@@ -1138,13 +1108,9 @@ def now_timestamp() -> int:
 
 @contextmanager
 def app_server_session(
-    codex_home: Path, *, generation: bool = False, private: bool = False,
-    binary: str | None = None, workspace_model: str | None = None,
+    codex_home: Path, *, generation: bool = False, private: bool = False, binary: str | None = None,
 ) -> Any:
-    session = JsonRpcSession(
-        codex_home, catalog="generation" if generation else None,
-        private=private, binary=binary, workspace_model=workspace_model,
-    )
+    session = JsonRpcSession(codex_home, catalog="generation" if generation else None, private=private, binary=binary)
     try:
         session.start()
         yield session
@@ -1413,10 +1379,10 @@ class RuntimeState:
             )
         binary = resolved_codex_binary()
         cli_version = codex_cli_version(binary)
-        if not workspace_model_qualified(cli_version, request["model"]):
+        if not cli_version:
             raise HttpError(
                 "workspace_unavailable",
-                "This Codex model is not qualified for Workspace on the installed CLI.",
+                "The installed Codex CLI is not a recognized stable release.",
                 HTTPStatus.CONFLICT,
             )
         if request["outputPolicy"] == "required" and not model_supports_hard_max_output_tokens(
@@ -1451,9 +1417,7 @@ class RuntimeState:
                     HTTPStatus.CONFLICT,
                 )
 
-            session = stack.enter_context(app_server_session(
-                codex_home, generation=True, private=True, binary=binary, workspace_model=request["model"],
-            ))
+            session = stack.enter_context(app_server_session(codex_home, generation=True, private=True, binary=binary))
             # The process that will submit the request must see the same
             # account as the preflight process, including its workspace ID.
             account = session.request("account/read", {"refreshToken": False}, timeout=REQUEST_TIMEOUT)
@@ -2613,17 +2577,23 @@ def workspace_notification_matches(message: Any, thread_id: str, turn_id: str) -
     return False
 
 
-def workspace_final_agent_message(item: Any) -> tuple[str, str] | None:
+def workspace_item_allowed(item: dict[str, Any]) -> bool:
+    if item.get("type") == "mcpToolCall":
+        return item.get("server") == "codex" and item.get("tool") in WORKSPACE_LISTING_TOOLS
+    return item.get("type") in WORKSPACE_ALLOWED_ITEM_TYPES
+
+
+def workspace_agent_message(item: Any) -> tuple[str, str, bool] | None:
+    """Returns the ID, the text and whether Codex labelled it the final answer."""
     if not isinstance(item, dict) or item.get("type") != "agentMessage":
         return None
     for flag in ("hidden", "suppressed", "isHidden", "isSuppressed"):
         if item.get(flag) is True:
             return None
     phase = item.get("phase")
-    if isinstance(phase, str) and phase.strip():
-        normalized_phase = re.sub(r"[^a-z0-9]", "", phase.lower())
-        if normalized_phase not in {"final", "finalanswer"}:
-            return None
+    labelled = isinstance(phase, str) and bool(phase.strip())
+    if labelled and re.sub(r"[^a-z0-9]", "", phase.lower()) not in {"final", "finalanswer"}:
+        return None
     text = item.get("text")
     if not isinstance(text, str) or not text.strip():
         return None
@@ -2640,7 +2610,7 @@ def workspace_final_agent_message(item: Any) -> tuple[str, str] | None:
             "Codex returned a final Workspace message without an identifier.",
             HTTPStatus.BAD_GATEWAY,
         )
-    return item_id, text
+    return item_id, text, labelled
 
 
 def collect_workspace_reply(
@@ -2650,40 +2620,39 @@ def collect_workspace_reply(
     deadline: float,
     usage_out: dict[str, Any] | None = None,
 ) -> str:
-    final_items: dict[str, str] = {}
+    messages: dict[str, str] = {}
+    final_ids: set[str] = set()
+
+    def require_allowed_item(item: dict[str, Any]) -> None:
+        if not workspace_item_allowed(item):
+            raise HttpError(
+                "workspace_generation_failed",
+                "Codex returned an unexpected event during a Workspace turn.",
+                HTTPStatus.BAD_GATEWAY,
+            )
 
     def collect_item(item: Any) -> None:
         if not isinstance(item, dict):
             return
-        item_type = item.get("type")
-        if item_type == "agentMessage":
-            parsed = workspace_final_agent_message(item)
-            if parsed is None:
-                return
-            item_id, text = parsed
-            if item_id in final_items:
-                if final_items[item_id] != text:
-                    raise HttpError(
-                        "workspace_generation_failed",
-                        "Codex returned conflicting copies of a Workspace message.",
-                        HTTPStatus.BAD_GATEWAY,
-                    )
-                return
-            if final_items:
-                raise HttpError(
-                    "workspace_generation_failed",
-                    "Codex returned more than one final Workspace message.",
-                    HTTPStatus.BAD_GATEWAY,
-                )
-            final_items[item_id] = text
+        require_allowed_item(item)
+        parsed = workspace_agent_message(item)
+        if parsed is None:
             return
-        if item_type in WORKSPACE_ALLOWED_ITEM_TYPES:
-            return
-        raise HttpError(
-            "workspace_generation_failed",
-            "Codex returned an unexpected event during a Workspace turn.",
-            HTTPStatus.BAD_GATEWAY,
-        )
+        item_id, text, labelled_final = parsed
+        if messages.setdefault(item_id, text) != text:
+            raise HttpError(
+                "workspace_generation_failed",
+                "Codex returned conflicting copies of a Workspace message.",
+                HTTPStatus.BAD_GATEWAY,
+            )
+        if labelled_final:
+            final_ids.add(item_id)
+        if len(final_ids) > 1:
+            raise HttpError(
+                "workspace_generation_failed",
+                "Codex returned more than one final Workspace message.",
+                HTTPStatus.BAD_GATEWAY,
+            )
 
     while True:
         remaining = deadline - time.monotonic()
@@ -2707,14 +2676,10 @@ def collect_workspace_reply(
             continue
         if method in {"item/started", "item/updated", "item/completed"}:
             item = params.get("item")
-            if isinstance(item, dict) and item.get("type") not in WORKSPACE_ALLOWED_ITEM_TYPES:
-                raise HttpError(
-                    "workspace_generation_failed",
-                    "Codex returned an unexpected event during a Workspace turn.",
-                    HTTPStatus.BAD_GATEWAY,
-                )
             if method == "item/completed":
                 collect_item(item)
+            elif isinstance(item, dict):
+                require_allowed_item(item)
             continue
         if method != "turn/completed":
             continue
@@ -2731,13 +2696,15 @@ def collect_workspace_reply(
                 collect_item(item)
         break
 
-    if len(final_items) != 1:
+    if not messages:
         raise HttpError(
             "workspace_generation_failed",
             "Codex completed the Workspace turn without one final assistant message.",
             HTTPStatus.BAD_GATEWAY,
         )
-    return next(iter(final_items.values()))
+    # Not every model labels its answer. Without a label, the last message is
+    # the answer, as in ordinary text generation.
+    return messages[next(iter(final_ids), None) or list(messages)[-1]]
 
 
 def require_user_id(value: Any, field_name: str) -> int:
@@ -2831,7 +2798,7 @@ STATE = RuntimeState()
 
 
 class RuntimeHandler(BaseHTTPRequestHandler):
-    server_version = "CodexWPSidecar/2.1.6"
+    server_version = "CodexWPSidecar/2.1.7"
 
     def do_GET(self) -> None:  # noqa: N802
         self._dispatch()

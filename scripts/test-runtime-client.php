@@ -287,7 +287,7 @@ foreach ( array( array( '', 502, 'Bad Gateway' ), array( '<html>A timeout occurr
 }
 
 // Successful HTTP alone must not establish sidecar identity or a passing diagnostic.
-$codex_valid_diagnostics = array( 'service' => 'codex-wp-sidecar', 'version' => '2.1.6', 'ok' => true, 'checks' => array() );
+$codex_valid_diagnostics = array( 'service' => 'codex-wp-sidecar', 'version' => '2.1.7', 'ok' => true, 'checks' => array() );
 foreach ( array( 'python_version', 'codex_cli', 'storage_root', 'user_config_overrides', 'codex_version', 'app_server', 'generation_policy' ) as $id ) {
 	$codex_valid_diagnostics['checks'][] = array( 'id' => $id, 'label' => $id, 'status' => 'pass', 'detail' => 'fixture' );
 }
@@ -330,7 +330,7 @@ $diagnostics = AIProviderForCodex\REST\DiagnosticsController::run()->get_data();
 $codex_assert( true === $diagnostics['ok'] && 9 === count( $diagnostics['rows'] ), 'diagnostics schema: complete passing sidecar response retains every check' );
 $codex_assert( true === $codex_transients['codex_provider_last_diagnostics']['ok'], 'diagnostics schema: complete passing response stores a passing verdict' );
 
-// Private workflow endpoints enforce a literal loopback origin and bounded, non-redirecting reads.
+// Private workflow endpoints enforce bounded, non-redirecting reads.
 $codex_reply = array( 'body' => '{"outputText":"fixture"}', 'response' => array( 'code' => 200, 'message' => 'OK' ) );
 $codex_options = new WordPress\AiClient\Providers\Http\DTO\RequestOptions();
 $codex_options->setMaxRedirects( 5 );
@@ -348,23 +348,32 @@ Codex_Runtime_Settings_Fixture::$base_url = 'http://[::1]:4317';
 $client->post( '/v1/responses/workspace', array( 'input' => 'fixture' ), $codex_options );
 $codex_assert( 3 === $codex_request_count && 'http://[::1]:4317/v1/responses/workspace' === $codex_last_url, 'private: bracketed IPv6 loopback origin is accepted' );
 
+// Workspace goes to the configured runtime, wherever text generation goes.
+foreach ( array( 'https://runtime.example.test', 'https://runtime.example.test/codex', 'http://localhost:4317' ) as $codex_origin ) {
+	Codex_Runtime_Settings_Fixture::$base_url = $codex_origin;
+	$before = $codex_request_count;
+	$caught = null;
+	try { $client->post( '/v1/responses/workspace', array( 'input' => 'fixture' ), $codex_options ); } catch ( Throwable $error ) { $caught = $error; }
+	$codex_assert( null === $caught && $before + 1 === $codex_request_count && $codex_origin . '/v1/responses/workspace' === $codex_last_url, "private: workspace request reaches the configured runtime at {$codex_origin}" );
+	$codex_assert( 0 === ( $codex_last_args['redirection'] ?? null ) && 2097152 === ( $codex_last_args['limit_response_size'] ?? null ), "private: workspace request to {$codex_origin} stays bounded and never follows a redirect" );
+}
+
 $codex_invalid_private_cases = array(
-	'remote host'          => array( 'http://192.0.2.10:4317', '/v1/responses/workspace', array() ),
-	'hostname loopback'    => array( 'http://localhost:4317', '/v1/responses/workspace', array() ),
-	'missing port'         => array( 'http://127.0.0.1', '/v1/responses/workspace', array() ),
-	'invalid port'         => array( 'http://127.0.0.1:99999', '/v1/responses/workspace', array() ),
-	'url credentials'      => array( 'http://user:pass@127.0.0.1:4317', '/v1/responses/workspace', array() ),
-	'base path'            => array( 'http://127.0.0.1:4317/proxy', '/v1/responses/workspace', array() ),
-	'base query'           => array( 'http://127.0.0.1:4317?x=1', '/v1/responses/workspace', array() ),
-	'base fragment'        => array( 'http://127.0.0.1:4317#x', '/v1/responses/workspace', array() ),
-	'https loopback'       => array( 'https://127.0.0.1:4317', '/v1/responses/workspace', array() ),
+	'edit remote host'       => array( 'http://192.0.2.10:4317', '/v1/responses/image/edit', array() ),
+	'edit hostname loopback' => array( 'http://localhost:4317', '/v1/responses/image/edit', array() ),
+	'edit missing port'      => array( 'http://127.0.0.1', '/v1/responses/image/edit', array() ),
+	'edit invalid port'      => array( 'http://127.0.0.1:99999', '/v1/responses/image/edit', array() ),
+	'edit url credentials'   => array( 'http://user:pass@127.0.0.1:4317', '/v1/responses/image/edit', array() ),
+	'edit base path'         => array( 'http://127.0.0.1:4317/proxy', '/v1/responses/image/edit', array() ),
+	'edit base query'        => array( 'http://127.0.0.1:4317?x=1', '/v1/responses/image/edit', array() ),
+	'edit base fragment'     => array( 'http://127.0.0.1:4317#x', '/v1/responses/image/edit', array() ),
+	'edit https loopback'    => array( 'https://127.0.0.1:4317', '/v1/responses/image/edit', array() ),
 	'query args'           => array( 'http://127.0.0.1:4317', '/v1/responses/workspace', array( 'x' => '1' ) ),
 	'path traversal'       => array( 'http://127.0.0.1:4317', '/v1/responses/workspace/../text', array() ),
 	'path suffix'          => array( 'http://127.0.0.1:4317', '/v1/responses/workspace/extra', array() ),
 	'path query'           => array( 'http://127.0.0.1:4317', '/v1/responses/workspace?x=1', array() ),
 	'path fragment'        => array( 'http://127.0.0.1:4317', '/v1/responses/workspace#x', array() ),
 	'absolute path'        => array( 'http://127.0.0.1:4317', 'http://192.0.2.10/v1/responses/workspace', array() ),
-	'edit remote host'     => array( 'http://192.0.2.10:4317', '/v1/responses/image/edit', array() ),
 );
 foreach ( $codex_invalid_private_cases as $label => $case ) {
 	Codex_Runtime_Settings_Fixture::$base_url = $case[0];

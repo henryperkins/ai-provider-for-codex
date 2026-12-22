@@ -116,15 +116,14 @@ The browser pass compares the Workspace, image and edit calls the fixture
 runtime received with the actor's new Request Log rows and requires them to
 match exactly. The bridge step drives General and Site turns through the
 installed plugin, the real sidecar and Codex 0.179.0 against a scripted
-model backend. It checks that each qualified Workspace model has an empty
-native tool surface and that the account-listed Code Mode model, strict
-policies and reference edits are refused before any generation. The privacy
+model backend. It checks that Workspace runs on the default model with only
+its audited code tool, and that strict policies and reference edits are
+refused before any generation. The privacy
 group exercises the actual REST and ability paths, context hook, sink, health
 cache and database rows with content logging enabled and disabled.
 
 On 0.179.0 this command exits 1, and `requirements_failed` names only
-`image_edit`. General and Site are qualified under `model_default` for the
-account-listed `gpt-5.5` on stock Codex 0.179.0. Their `required`
+`image_edit`. General and Site are qualified under `model_default`. Their `required`
 policy is insufficient until an upstream output-maximum contract exists. See the
 [workflow qualification record](workflow-qualification-2026-12-20.md), the
 [remediation record](workflow-remediation-2026-12-21.md) and

@@ -162,11 +162,9 @@ class WorkspaceTestCase(unittest.TestCase):
         calls = opened if opened is not None else []
 
         @contextmanager
-        def open_session(codex_home, *, generation=False, private=False, binary=None, workspace_model=None):
+        def open_session(codex_home, *, generation=False, private=False, binary=None):
             self.assertTrue(private)
             self.assertIsNotNone(binary)
-            if generation:
-                self.assertIsNotNone(workspace_model)
             calls.append("generation" if generation else "preflight")
             yield preflight if not generation else generation_session
 
@@ -287,7 +285,6 @@ class WorkspaceCliIdentityTest(unittest.TestCase):
             self.assertEqual(main.codex_cli_version(), "0.179.0")
             changed = main.codex_cli_version()
             self.assertEqual(changed, "0.180.0")
-            self.assertFalse(main.workspace_model_qualified(changed, "gpt-5.5"))
 
     def test_prerelease_or_unrecognized_version_cannot_grant_workspace(self):
         for index, output in enumerate(("codex-cli 0.179.0-canary.1", "codex-cli 0.179.0+custom", "unknown release")):
@@ -297,14 +294,21 @@ class WorkspaceCliIdentityTest(unittest.TestCase):
 
 
 class WorkspacePolicyTest(WorkspaceTestCase):
-    def test_code_mode_model_is_refused_even_when_the_account_reports_it(self):
-        model = "gpt-6-astra"
-        preflight = FakeSession(models={"data": [{"id": model, "model": model}]})
-        result, preflight, generation = self.generate(self.valid_payload(model=model), preflight=preflight)
+    def test_any_model_the_account_reports_can_serve_on_any_stable_cli(self):
+        for model, cli in (("gpt-6.2-sol", "0.179.0"), ("gpt-6-astra", "0.179.0"), ("gpt-6.2-sol", "0.180.0")):
+            with self.subTest(model=model, cli=cli):
+                preflight = FakeSession(models={"data": [{"id": model, "model": model}]})
+                result, _preflight, generation = self.generate(self.valid_payload(model=model), preflight=preflight, cli=cli)
+                self.assertIsInstance(result, dict, result)
+                self.assertEqual((result["model"], result["outputText"]), (model, "Final answer"))
+                thread = next(params for method, params in generation.requests if method == "thread/start")
+                self.assertEqual(thread["model"], model)
+
+    def test_unidentified_cli_release_starts_no_session(self):
+        result, preflight, generation = self.generate(self.valid_payload(), cli=None)
         self.assertIsInstance(result, main.HttpError)
         self.assertEqual(result.code, "workspace_unavailable")
-        self.assertEqual(preflight.requests, [])
-        self.assertEqual(generation.requests, [])
+        self.assertEqual((preflight.requests, generation.requests), ([], []))
 
     def test_strict_policy_refuses_stock_cli_before_any_session_or_turn(self):
         payload = self.valid_payload(outputPolicy="required", maxOutputTokens=16384)
@@ -398,13 +402,7 @@ class WorkspacePolicyTest(WorkspaceTestCase):
                 self.assertIsInstance(result, main.HttpError)
                 self.assertEqual(result.code, "invalid_json_output")
 
-    def test_unqualified_model_or_missing_catalog_model_starts_no_turn(self):
-        result, preflight, generation = self.generate(self.valid_payload(model="unknown-model"))
-        self.assertIsInstance(result, main.HttpError)
-        self.assertEqual(result.code, "workspace_unavailable")
-        self.assertEqual(preflight.requests, [])
-        self.assertEqual(generation.requests, [])
-
+    def test_model_the_account_does_not_report_starts_no_turn(self):
         missing_catalog = FakeSession(models={"data": [{"id": "gpt-5.5-other", "model": "gpt-5.5-other"}]})
         result, _preflight, generation = self.generate(self.valid_payload(), preflight=missing_catalog)
         self.assertIsInstance(result, main.HttpError)
@@ -541,8 +539,21 @@ class CollectWorkspaceReplyTest(unittest.TestCase):
         self.assertEqual(caught.exception.code, "workspace_generation_failed")
 
         with self.assertRaises(main.HttpError) as caught:
-            self.collect([terminal(items=[final_item("msg_1"), final_item("msg_2")])])
+            self.collect([terminal(items=[
+                final_item("msg_1", phase="final_answer"), final_item("msg_2", phase="final_answer"),
+            ])])
         self.assertEqual(caught.exception.code, "workspace_generation_failed")
+
+    def test_last_message_is_the_reply_when_codex_does_not_label_it(self):
+        # A model with a code tool can write a lead-in, run code, then answer.
+        lead_in, answer = final_item("msg_1", "Let me check"), final_item("msg_2", "Final answer")
+        self.assertEqual(self.collect([completed_item(lead_in), completed_item(answer), terminal()]), "Final answer")
+        self.assertEqual(self.collect([completed_item(lead_in), completed_item(answer),
+                                       terminal(items=[lead_in, answer])]), "Final answer")
+        # A declared answer wins, whichever unlabelled text surrounds it.
+        declared = final_item("msg_3", "Declared answer", phase="final_answer")
+        self.assertEqual(self.collect([completed_item(lead_in), completed_item(declared), completed_item(answer), terminal()]),
+                         "Declared answer")
 
     def test_rejects_delta_only_and_missing_final_output(self):
         notifications = [
@@ -559,10 +570,21 @@ class CollectWorkspaceReplyTest(unittest.TestCase):
             self.collect([terminal(items=[final_item(text=" \n\t ")])])
         self.assertEqual(caught.exception.code, "workspace_generation_failed")
 
+    def test_accepts_the_code_tools_own_helper_calls(self):
+        # Recorded from Codex 0.179.0: exec code calling tools.list_mcp_resources().
+        call = {"type": "mcpToolCall", "id": "exec-1", "server": "codex", "tool": "list_mcp_resources", "arguments": {}}
+        started = {"method": "item/started", "params": {"threadId": "thread_ws", "turnId": "turn_ws",
+                                                        "item": {**call, "status": "inProgress"}}}
+        self.assertEqual(self.collect([
+            started, completed_item({**call, "status": "completed"}), completed_item(final_item()),
+            terminal(items=[{**call, "status": "completed"}, final_item()]),
+        ]), "Final answer")
+
     def test_rejects_unrequested_tool_events(self):
         for item in (
             {"type": "commandExecution", "id": "cmd_1", "command": "ls"},
             {"type": "mcpToolCall", "id": "call_1", "tool": "fixture"},
+            {"type": "mcpToolCall", "id": "call_3", "server": "other", "tool": "list_mcp_resources"},
             {"type": "dynamicToolCall", "id": "call_2", "tool": "fixture"},
         ):
             with self.subTest(item=item["type"]):

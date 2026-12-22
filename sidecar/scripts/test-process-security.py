@@ -43,8 +43,8 @@ class ProcessSecurityTest(unittest.TestCase):
             "    (home / 'debug-args').write_text(json.dumps(sys.argv[1:]))\n"
             "    models = [{'slug': 'account-model', 'display_name': 'Account model',\n"
             "         'apply_patch_tool_type': 'freeform', 'experimental_supported_tools': ['send_message_to_user_async'], 'supports_search_tool': True}, {'slug': 'other'}]\n"
-            "    if (home / 'workspace-direct').exists(): models[0]['tool_mode'] = None\n"
-            "    if (home / 'workspace-code-mode').exists(): models[0]['tool_mode'] = 'code_mode_only'\n"
+            "    if (home / 'unset-tool-mode').exists(): models[0]['tool_mode'] = None\n"
+            "    if (home / 'code-mode').exists(): models[0]['tool_mode'] = 'code_mode_only'\n"
             "    print(json.dumps({'models': models}))\n"
             "    sys.exit(0)\n"
             "if (home / 'private-failure').exists():\n"
@@ -144,23 +144,17 @@ class ProcessSecurityTest(unittest.TestCase):
         self.assertEqual(error.exception.code, "runtime_policy_rejected")
         self.assertEqual(list(self.home.glob(".wp-models-*")), [])
 
-    def test_workspace_rejects_changed_or_unconfirmed_direct_tool_metadata(self):
+    def test_generation_keeps_the_tool_mode_codex_reports(self):
         self.home.mkdir(parents=True)
-        for marker, allowed in (("workspace-direct", True), ("workspace-code-mode", False), (None, True)):
+        for marker, mode in ((None, {}), ("unset-tool-mode", {"tool_mode": None}), ("code-mode", {"tool_mode": "code_mode_only"})):
             with self.subTest(marker=marker):
                 if marker:
                     (self.home / marker).touch()
                 try:
-                    if allowed:
-                        with main.app_server_session(self.home, generation=True, workspace_model="account-model") as session:
-                            self.assertEqual(session.request("thread/start", {"model": "account-model"})["model"], "account-model")
-                            catalog = json.loads((Path(session._catalog_dir.name) / "models.json").read_text())
-                            self.assertEqual(catalog["models"][0]["tool_mode"], "direct")
-                    else:
-                        with self.assertRaises(main.HttpError), main.app_server_session(
-                            self.home, generation=True, workspace_model="account-model"
-                        ):
-                            self.fail("Workspace accepted a model without verified direct-tool metadata")
+                    with main.app_server_session(self.home, generation=True, private=True) as session:
+                        self.assertEqual(session.request("thread/start", {"model": "account-model"})["model"], "account-model")
+                        model = json.loads((Path(session._catalog_dir.name) / "models.json").read_text())["models"][0]
+                        self.assertEqual({key: model[key] for key in model if key == "tool_mode"}, mode)
                 finally:
                     if marker:
                         (self.home / marker).unlink()

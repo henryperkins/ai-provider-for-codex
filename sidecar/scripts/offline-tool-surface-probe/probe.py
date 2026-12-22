@@ -520,19 +520,6 @@ def check_scenario(report: dict) -> list[str]:
     return [f"{name}: {failure}" for failure in failures]
 
 
-def check_workspace_qualification(reports: list[dict], cli_version: str) -> list[str]:
-    """Every advertised Workspace model needs a passing direct text observation."""
-    direct = {
-        model
-        for report in reports
-        if report["scenario"].startswith("text-workspace-") and report["scenario"].endswith("direct-tool")
-        and not check_scenario(report)
-        for model in report["models_requested"]
-    }
-    unsupported = main.QUALIFIED_WORKSPACE_MODELS.get(cli_version, frozenset()) - direct
-    return [f"Workspace-qualified model {model} lacks explicit tool-free wire evidence" for model in sorted(unsupported)]
-
-
 def binary_version(expected: str) -> str:
     actual = subprocess.check_output(["/codex/codex", "--version"], text=True, timeout=10).strip()
     if actual != f"codex-cli {expected}":
@@ -599,8 +586,9 @@ def main_entry() -> int:
             "model": model, "modelPreferences": [model], "input": "Say hello.",
         })
 
-    for model in sorted(main.QUALIFIED_WORKSPACE_MODELS.get(tested_version, frozenset())):
-        scenarios.append((f"text-workspace-{model}-direct-tool", lambda model=model: workspace_round(model), model))
+    # Workspace serves every listed text model, so cover one of each kind.
+    for mode, model in (("code-mode", CODE_MODE_MODEL), ("direct-tool", DIRECT_MODEL)):
+        scenarios.append((f"text-workspace-{mode}", lambda model=model: workspace_round(model), model))
 
     reports = []
     failed_assertions = []
@@ -617,7 +605,6 @@ def main_entry() -> int:
             f"tools={report['tools_offered']}"
         )
 
-    failed_assertions.extend(check_workspace_qualification(reports, tested_version))
     OUT.mkdir(parents=True, exist_ok=True)
     evidence = {
         "ok": not failed_assertions,
@@ -631,7 +618,6 @@ def main_entry() -> int:
         "launch_command": [*main.codex_app_server_command(), "--config", "model_catalog_json=<private-file>"],
         "fixture": "The mock account changes only the display name of " + DIRECT_MODEL,
         "scenarios": reports,
-        "workspace_qualified_models": sorted(main.QUALIFIED_WORKSPACE_MODELS.get(tested_version, frozenset())),
         "failures": failed_assertions,
     }
     (OUT / "probe-report.json").write_text(json.dumps(evidence, indent=2), encoding="utf-8")

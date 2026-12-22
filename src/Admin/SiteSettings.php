@@ -327,7 +327,7 @@ final class SiteSettings {
 			[
 				'type'              => 'string',
 				'sanitize_callback' => [ Settings::class, 'sanitize_workspace_output_policy' ],
-				'default'           => Settings::WORKSPACE_OUTPUT_POLICY_REQUIRED,
+				'default'           => Settings::WORKSPACE_OUTPUT_POLICY_MODEL_DEFAULT,
 			]
 		);
 	}
@@ -491,11 +491,10 @@ final class SiteSettings {
 								<div class="codex-provider-field">
 									<label for="<?php echo esc_attr( Settings::OPTION_WORKSPACE_OUTPUT_POLICY ); ?>"><?php esc_html_e( 'Workspace output policy', 'scriptorium-ai-provider-for-codex' ); ?></label>
 									<select id="<?php echo esc_attr( Settings::OPTION_WORKSPACE_OUTPUT_POLICY ); ?>" name="<?php echo esc_attr( Settings::OPTION_WORKSPACE_OUTPUT_POLICY ); ?>">
-										<option value="<?php echo esc_attr( Settings::WORKSPACE_OUTPUT_POLICY_REQUIRED ); ?>" <?php selected( Settings::get_workspace_output_policy(), Settings::WORKSPACE_OUTPUT_POLICY_REQUIRED ); ?>><?php esc_html_e( 'Require the Workspace output maximum (16,384 tokens per model round)', 'scriptorium-ai-provider-for-codex' ); ?></option>
 										<option value="<?php echo esc_attr( Settings::WORKSPACE_OUTPUT_POLICY_MODEL_DEFAULT ); ?>" <?php selected( Settings::get_workspace_output_policy(), Settings::WORKSPACE_OUTPUT_POLICY_MODEL_DEFAULT ); ?>><?php esc_html_e( 'Use the Codex model default for Workspace', 'scriptorium-ai-provider-for-codex' ); ?></option>
+										<option value="<?php echo esc_attr( Settings::WORKSPACE_OUTPUT_POLICY_REQUIRED ); ?>" <?php selected( Settings::get_workspace_output_policy(), Settings::WORKSPACE_OUTPUT_POLICY_REQUIRED ); ?>><?php esc_html_e( 'Require the Workspace output maximum (16,384 tokens per model round)', 'scriptorium-ai-provider-for-codex' ); ?></option>
 									</select>
-									<p class="description"><?php esc_html_e( 'Use the Codex model default for Workspace. The 16,384-token maximum will not be enforced.', 'scriptorium-ai-provider-for-codex' ); ?></p>
-									<p class="description"><?php esc_html_e( 'The required policy stays strict when a site filters wpai_workspace_max_output_tokens or when the runtime does not enforce the maximum.', 'scriptorium-ai-provider-for-codex' ); ?></p>
+									<p class="description"><?php esc_html_e( 'By default, replies follow the Codex model\'s own limit. If you require the maximum, or a site filters wpai_workspace_max_output_tokens, Workspace is unavailable until the runtime can enforce it.', 'scriptorium-ai-provider-for-codex' ); ?></p>
 								</div>
 								<div class="codex-provider-field">
 									<input type="hidden" name="<?php echo esc_attr( Settings::OPTION_IMAGE_EDITING_ENABLED ); ?>" value="0" />

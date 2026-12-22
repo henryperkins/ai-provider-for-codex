@@ -101,7 +101,7 @@ final class Policy {
 		if ( $required && ! $hard_max ) {
 			return new WP_Error(
 				'workspace_output_policy_unavailable',
-				__( 'The linked Codex runtime cannot enforce the required Workspace output maximum. Use a runtime that enforces the limit, or explicitly opt in to the Codex model default in Settings > Codex Provider.', 'scriptorium-ai-provider-for-codex' ),
+				__( 'The linked Codex runtime cannot enforce the required Workspace output maximum. Choose the Codex model default in Settings > Codex Provider, or use a runtime that enforces the limit.', 'scriptorium-ai-provider-for-codex' ),
 				array( 'status' => 400 )
 			);
 		}
@@ -166,7 +166,7 @@ final class Policy {
 				'show'      => true,
 				'available' => false,
 				'policy'    => 'unavailable',
-				'message'   => __( 'Codex Workspace is unavailable because the linked Codex runtime cannot enforce the required output maximum. An administrator can explicitly opt in to the Codex model default in Settings > Codex Provider.', 'scriptorium-ai-provider-for-codex' ),
+				'message'   => __( 'Codex Workspace is unavailable because the linked Codex runtime cannot enforce the required output maximum. An administrator can choose the Codex model default in Settings > Codex Provider.', 'scriptorium-ai-provider-for-codex' ),
 			);
 		}
 
@@ -183,11 +183,12 @@ final class Policy {
 			);
 		}
 
+		// The default needs no notice.
 		return array(
-			'show'      => true,
+			'show'      => false,
 			'available' => true,
 			'policy'    => Settings::WORKSPACE_OUTPUT_POLICY_MODEL_DEFAULT,
-			'message'   => __( 'Codex Workspace output policy: Use the Codex model default for Workspace. The 16,384-token maximum will not be enforced.', 'scriptorium-ai-provider-for-codex' ),
+			'message'   => '',
 		);
 	}
 
@@ -225,7 +226,7 @@ final class Policy {
 			$configured    = is_array( $config ) ? trim( (string) ( $config['model'] ?? '' ) ) : '';
 
 			if ( '' !== $provider || '' !== $configured ) {
-				if ( 'codex' !== $provider || '' === $configured ) {
+				if ( 'codex' !== $provider ) {
 					return new WP_Error(
 						'workspace_model_unavailable',
 						__( 'The explicitly selected Workspace model is not served by the Codex provider.', 'scriptorium-ai-provider-for-codex' ),
@@ -233,6 +234,7 @@ final class Policy {
 					);
 				}
 
+				// Empty when only the provider was chosen. The user's own model then applies.
 				$model_id = $configured;
 			}
 		}

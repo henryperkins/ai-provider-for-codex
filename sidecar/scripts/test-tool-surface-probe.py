@@ -129,20 +129,6 @@ class ProbeEvidenceTest(unittest.TestCase):
         self.assertEqual(entry["model_request"]["tool_names"], [])
         self.assertEqual(probe.check_scenario(self.report(entry)), [])
 
-    def test_workspace_allowlist_requires_a_passing_direct_text_observation(self):
-        entry = self.post({"model": probe.DIRECT_MODEL, "input": [{"type": "message"}], "tools": []})
-        direct = self.report(entry)
-        self.assertTrue(probe.check_workspace_qualification([direct], "0.179.0"))
-        direct["scenario"] = f"text-workspace-{probe.DIRECT_MODEL}-direct-tool"
-        self.assertEqual(probe.check_workspace_qualification([direct], "0.179.0"), [])
-        self.assertTrue(probe.check_workspace_qualification([], "0.179.0"))
-        with mock.patch.dict(probe.main.QUALIFIED_WORKSPACE_MODELS, {"0.179.0": frozenset({probe.DIRECT_MODEL, probe.CODE_MODE_MODEL})}):
-            self.assertEqual(probe.check_workspace_qualification([direct], "0.179.0"), [
-                f"Workspace-qualified model {probe.CODE_MODE_MODEL} lacks explicit tool-free wire evidence",
-            ])
-        entry["model_request"]["explicit_empty_tools"] = False
-        self.assertTrue(probe.check_workspace_qualification([direct], "0.179.0"))
-
     def test_only_an_explicit_empty_direct_text_surface_passes(self):
         body = {"model": probe.DIRECT_MODEL, "input": [{"type": "message"}]}
         for extra in ({}, {"tools": None}, {"tools": {}}, {"tools": [], "input": []},

@@ -522,14 +522,54 @@ final class CodexTextGenerationModel extends AbstractApiBasedModel implements Te
 			return null;
 		}
 
-		if ( ! $config->getOutputSchema() ) {
+		$schema = $config->getOutputSchema();
+
+		if ( ! $schema ) {
 			return [ 'type' => 'json_object' ];
 		}
 
 		return [
 			'type'   => 'json_schema',
-			'schema' => $config->getOutputSchema(),
+			'schema' => self::close_schema_objects( $schema ),
 		];
+	}
+
+	/**
+	 * Closes the schema objects that do not say whether they allow other properties.
+	 *
+	 * Codex always asks OpenAI for strict output, which refuses such a schema.
+	 * An answer that fits the closed schema also fits the original. An explicit
+	 * choice and an object that lists no properties stay as the caller wrote them.
+	 *
+	 * @param array<string,mixed> $schema JSON schema.
+	 * @return array<string,mixed>
+	 */
+	private static function close_schema_objects( array $schema ): array {
+		if (
+			! empty( $schema['properties'] )
+			&& is_array( $schema['properties'] )
+			&& ! array_key_exists( 'additionalProperties', $schema )
+		) {
+			$schema['additionalProperties'] = false;
+		}
+
+		if ( isset( $schema['items'] ) && is_array( $schema['items'] ) ) {
+			$schema['items'] = self::close_schema_objects( $schema['items'] );
+		}
+
+		foreach ( [ 'properties', 'anyOf', '$defs', 'definitions' ] as $key ) {
+			if ( ! isset( $schema[ $key ] ) || ! is_array( $schema[ $key ] ) ) {
+				continue;
+			}
+
+			foreach ( $schema[ $key ] as $name => $part ) {
+				if ( is_array( $part ) ) {
+					$schema[ $key ][ $name ] = self::close_schema_objects( $part );
+				}
+			}
+		}
+
+		return $schema;
 	}
 
 	/**

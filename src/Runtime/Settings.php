@@ -35,8 +35,7 @@ final class Settings {
 	 * @var string[]
 	 */
 	private const DEFAULT_ALLOWED_MODELS = [
-		'gpt-5-codex',
-		'gpt-5.3-codex',
+		'gpt-6.2-sol',
 	];
 
 	/**
@@ -132,7 +131,7 @@ final class Settings {
 	 * @return string `required` or `model_default`.
 	 */
 	public static function get_workspace_output_policy(): string {
-		$value = get_option( self::OPTION_WORKSPACE_OUTPUT_POLICY, self::WORKSPACE_OUTPUT_POLICY_REQUIRED );
+		$value = get_option( self::OPTION_WORKSPACE_OUTPUT_POLICY, self::WORKSPACE_OUTPUT_POLICY_MODEL_DEFAULT );
 
 		return self::sanitize_workspace_output_policy( $value );
 	}
@@ -146,9 +145,9 @@ final class Settings {
 	public static function sanitize_workspace_output_policy( $value ): string {
 		$value = is_string( $value ) ? strtolower( trim( $value ) ) : '';
 
-		return self::WORKSPACE_OUTPUT_POLICY_MODEL_DEFAULT === $value
-			? self::WORKSPACE_OUTPUT_POLICY_MODEL_DEFAULT
-			: self::WORKSPACE_OUTPUT_POLICY_REQUIRED;
+		return self::WORKSPACE_OUTPUT_POLICY_REQUIRED === $value
+			? self::WORKSPACE_OUTPUT_POLICY_REQUIRED
+			: self::WORKSPACE_OUTPUT_POLICY_MODEL_DEFAULT;
 	}
 
 	/**

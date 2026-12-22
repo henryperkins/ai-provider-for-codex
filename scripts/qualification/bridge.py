@@ -59,6 +59,7 @@ class WorkspaceBackend(delivery.DeliveryBackend):
             entry["workspace"] = {
                 "format": fmt.get("type"),
                 "schema": fmt.get("schema") if fmt.get("type") == "json_schema" else None,
+                "code_ran": any(isinstance(item, dict) and item.get("type") == "custom_tool_call_output" for item in body["input"]),
                 "tool_results": sum(text.count("TOOL_RESULT id=") for text in texts),
                 "follow_up": any(GENERAL_TEXT in text for text in texts),
             }
@@ -69,6 +70,11 @@ class WorkspaceBackend(delivery.DeliveryBackend):
         if observed is None:
             return super().completion_items()
         if observed["schema"] is None:
+            if not observed["follow_up"] and not observed["code_ran"]:
+                # A model with a code tool can write a lead-in and run a script first.
+                return [assistant_message("Let me check."), {
+                    "type": "custom_tool_call", "call_id": "call_bridge", "namespace": "functions", "name": "exec",
+                    "input": "text(await tools.list_mcp_resources({}));"}]
             return [assistant_message(GENERAL_TEXT)]
         decision = ({"name": "", "arguments": "{}", "text": SITE_TEXT} if observed["tool_results"]
                     else {"name": SITE_FUNCTION, "arguments": "{}", "text": ""})
@@ -84,9 +90,9 @@ class WorkspaceBackend(delivery.DeliveryBackend):
 
 
 def verify_workspace(rows, model):
-    """Model traffic of the Workspace phase: a General turn and its follow-up with
-    no output schema, then a Site call and answer under the decision schema. All
-    use the bridge model with an explicitly empty native tool list."""
+    """Model traffic of the Workspace phase: a General turn that runs a script and
+    its follow-up with no output schema, then a Site call and answer under the
+    decision schema. All use the bridge model and offer only its audited code tool."""
     sequence = []
     for row in rows:
         path = row["path"].split("?")[0]
@@ -97,19 +103,19 @@ def verify_workspace(rows, model):
             continue
         request, observed = row["model_request"] or {}, row.get("workspace")
         if (row["status"] != 200 or observed is None or request.get("model") != model
-                or request.get("explicit_empty_tools") is not True or request.get("tool_names") != []
-                or request.get("additional_tools") or request.get("code_mode_nested_tools")):
-            raise ValueError("A Workspace model request offered tools or used another model")
+                or set(request.get("tool_names") or []) != probe.AUDITED_TOOL_ALLOWLIST
+                or not set(request.get("code_mode_nested_tools") or []) <= probe.CODE_MODE_ALLOWLIST):
+            raise ValueError("A Workspace model request offered an unexpected tool or used another model")
         schema = observed["schema"]
         if schema is None:
-            sequence.append("general-follow-up" if observed["follow_up"] else "general")
+            sequence.append("general-follow-up" if observed["follow_up"] else "general" if observed["code_ran"] else "general-code")
             continue
         names = ((schema.get("properties") or {}).get("name") or {}).get("enum") or []
         if (schema.get("required") != ["name", "arguments", "text"] or schema.get("additionalProperties") is not False
                 or "" not in names or SITE_FUNCTION not in names or observed["tool_results"] > 1):
             raise ValueError("The Site decision schema or history did not reach the model intact")
         sequence.append("site-answer" if observed["tool_results"] else "site-call")
-    if sequence != ["general", "general-follow-up", "site-call", "site-answer"]:
+    if sequence != ["general-code", "general", "general-follow-up", "site-call", "site-answer"]:
         formats = [row["workspace"]["format"] for row in rows if row.get("workspace")]
         raise ValueError(f"Unexpected Workspace model sequence {sequence} with formats {formats}")
     return sequence

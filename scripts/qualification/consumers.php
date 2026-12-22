@@ -131,9 +131,12 @@ if ( 'bridge-workflows' === $args[0] ) {
 		( new ConnectionService() )->refresh_snapshot( $actor );
 		ModelCatalogState::update_user_preferred_model( $actor, $model );
 		$capabilities = WorkflowCapabilities::for_user( $actor );
-		$check( true === $capabilities['valid'] && 'codex' === $capabilities['runtime'] && true === ( $capabilities['text'][ $model ]['workspace'] ?? null )
-			&& true === ( $capabilities['text'][ $model ]['decisions'] ?? null ) && [ $model ] === array_keys( $capabilities['text'] ) && false === $capabilities['imageEditing'],
-			'The real sidecar qualifies only the direct Workspace bridge model and withholds image editing.' );
+		$listed       = ModelCatalogState::get_user_snapshot_catalog( $actor )['text_model_ids'];
+		$check( true === $capabilities['valid'] && 'codex' === $capabilities['runtime'] && in_array( $model, $listed, true ) && count( $listed ) > 1
+			&& [] === array_filter( $listed, static function ( string $id ) use ( $capabilities ): bool {
+				return true !== ( $capabilities['text'][ $id ]['workspace'] ?? null ) || true !== ( $capabilities['text'][ $id ]['decisions'] ?? null );
+			} ) && false === $capabilities['imageEditing'],
+			'The real sidecar offers Workspace for every listed text model and withholds image editing.' );
 		$turn = static function ( array $params ) use ( $rows, &$conversations ): array {
 			$before  = count( $rows() );
 			$request = new WP_REST_Request( 'POST', '/ai/v1/workspace/messages' );
@@ -169,15 +172,6 @@ if ( 'bridge-workflows' === $args[0] ) {
 			] );
 			return [ 'status' => $reply->get_status(), 'data' => $data, 'logged' => $logged, 'summary' => $summary ];
 		};
-		$code_mode_model = 'gpt-6-astra';
-		$catalog = ModelCatalogState::get_user_snapshot_catalog( $actor );
-		$check( in_array( $code_mode_model, $catalog['text_model_ids'], true ), 'The real account fixture also reports a Code Mode text model.' );
-		ModelCatalogState::update_user_preferred_model( $actor, $code_mode_model );
-		foreach ( [ 'general', 'site' ] as $scope ) {
-			$blocked = $turn( [ 'scope' => $scope, 'message' => 'Code Mode refusal', 'new_conversation_id' => wp_generate_uuid4() ] );
-			$check( 400 === $blocked['status'] && 'workspace_model_unavailable' === ( $blocked['data']['code'] ?? null ) && [] === $blocked['logged'], "The account-listed Code Mode model cannot serve $scope Workspace. " . $blocked['summary'] );
-		}
-		ModelCatalogState::update_user_preferred_model( $actor, $model );
 		$general_id = wp_generate_uuid4();
 		$general    = [
 			$turn( [ 'scope' => 'general', 'message' => 'Bridge first question', 'new_conversation_id' => $general_id ] ),

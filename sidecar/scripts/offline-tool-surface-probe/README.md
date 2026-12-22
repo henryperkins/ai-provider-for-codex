@@ -40,12 +40,10 @@ and individual outcomes.
   the image tool. Missing observations, invalid tool declarations and
   tool results fail the observational check. It returns only fixed text
   and verifies that an image turn rejects that text.
-- Every model in `QUALIFIED_WORKSPACE_MODELS` for the tested release must
-  complete a real private Workspace round with an explicitly empty native
-  tool array. This exercises the direct-mode catalog preparation as well as the
-  restricted turn. The WordPress bridge separately exercises both Workspace scopes
-  with the qualified `gpt-5.5` and verifies that an account-listed Code Mode
-  model is refused before a generation request.
+- One Code Mode model and one direct model each complete a real private
+  Workspace round under the same tool checks as text generation. The WordPress
+  bridge separately runs both Workspace scopes on `gpt-6.2-sol`, including a
+  turn that runs a script before it answers.
 - [Native image delivery](delivery.py) uses a separate container. On a
   direct-tool image turn its mock asks for one fixed, file-free image call,
   supplies known PNG bytes at the image endpoint, then receives the tool
@@ -98,7 +96,7 @@ PROBE_OUT=/path/to/new-evidence-directory \
 bash sidecar/scripts/offline-tool-surface-probe/run.sh --all-models
 ```
 
-With no flag, this runs the four representative cases for `gpt-5.5` and
+With no flag, this runs the six representative cases for `gpt-5.5` and
 `gpt-6-astra`. The full verification command adds the other models in the
 release catalog, including hidden entries. This does not establish that an
 account can use those models. Use `--delivery` or `--interfaces` to run

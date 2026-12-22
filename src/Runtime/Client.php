@@ -40,10 +40,11 @@ final class Client {
 	private const TEXT_GENERATION_TIMEOUT = 360;
 
 	/**
-	 * Private endpoints that require a literal loopback origin and bounded reads.
+	 * Private endpoints with bounded reads, fixed errors and no redirects.
 	 */
 	private const WORKSPACE_PATH = '/v1/responses/workspace';
 
+	/** Also requires a literal loopback origin. */
 	private const IMAGE_EDIT_PATH = '/v1/responses/image/edit';
 
 	private const WORKSPACE_RESPONSE_LIMIT = 2097152;
@@ -357,6 +358,11 @@ final class Client {
 
 		if ( [] !== $query ) {
 			throw self::private_request_exception( esc_html__( 'The Codex workflow request must not include query parameters.', 'scriptorium-ai-provider-for-codex' ) );
+		}
+
+		// Workspace goes wherever the site's other Codex requests go.
+		if ( self::WORKSPACE_PATH === $path ) {
+			return;
 		}
 
 		if ( defined( 'WP_PROXY_HOST' ) && '' !== trim( (string) constant( 'WP_PROXY_HOST' ) ) ) {

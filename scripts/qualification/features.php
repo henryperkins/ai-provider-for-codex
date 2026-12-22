@@ -13,6 +13,22 @@ use WordPress\AI\Experiments\AI_Workspace\Conversation_Store;
 use WordPress\AI\Experiments\AI_Workspace\Turn_Context;
 use WordPress\AI\Experiments\Key_Encryption\Key_Encryption;
 use WordPress\AI\Stats\Stats_Provider_Interface;
+use WordPress\AiClient\AiClient;
+use WordPress\AiClient\Messages\DTO\MessagePart;
+use WordPress\AiClient\Messages\DTO\ModelMessage;
+use WordPress\AiClient\Providers\AbstractProvider;
+use WordPress\AiClient\Providers\ApiBasedImplementation\AbstractApiBasedModel;
+use WordPress\AiClient\Providers\Contracts\ModelMetadataDirectoryInterface;
+use WordPress\AiClient\Providers\Contracts\ProviderAvailabilityInterface;
+use WordPress\AiClient\Providers\DTO\ProviderMetadata;
+use WordPress\AiClient\Providers\Enums\ProviderTypeEnum;
+use WordPress\AiClient\Providers\Models\Contracts\ModelInterface;
+use WordPress\AiClient\Providers\Models\DTO\ModelMetadata;
+use WordPress\AiClient\Providers\Models\TextGeneration\Contracts\TextGenerationModelInterface;
+use WordPress\AiClient\Results\DTO\Candidate;
+use WordPress\AiClient\Results\DTO\GenerativeAiResult;
+use WordPress\AiClient\Results\DTO\TokenUsage;
+use WordPress\AiClient\Results\Enums\FinishReasonEnum;
 
 require __DIR__ . '/fixture.php';
 
@@ -39,6 +55,58 @@ class Codex_Fixture_Stats implements Stats_Provider_Interface {
 	}
 }
 add_filter( 'wpai_stats_providers', static function () { return [ Codex_Fixture_Stats::class ]; } );
+
+// Stands in for another connected provider. It answers without HTTP and records
+// who asked. Registered late, so the checks before it see Codex alone.
+class Codex_Fixture_Other_Provider extends AbstractProvider {
+	public static array $askers = [];
+	public static ModelMetadata $like;
+	protected static function createProviderMetadata(): ProviderMetadata {
+		return new ProviderMetadata( 'fixture-other', 'Other provider', ProviderTypeEnum::cloud() );
+	}
+	protected static function createProviderAvailability(): ProviderAvailabilityInterface {
+		return new class() implements ProviderAvailabilityInterface {
+			public function isConfigured(): bool { return true; }
+		};
+	}
+	protected static function createModelMetadataDirectory(): ModelMetadataDirectoryInterface {
+		return new class() implements ModelMetadataDirectoryInterface {
+			public function listModelMetadata(): array { return [ $this->getModelMetadata( 'other-model' ) ]; }
+			public function hasModelMetadata( string $id ): bool { return 'other-model' === $id; }
+			public function getModelMetadata( string $id ): ModelMetadata {
+				// The same abilities as the Codex text model, so only preference decides.
+				$like = Codex_Fixture_Other_Provider::$like;
+				return new ModelMetadata( $id, 'Other model', $like->getSupportedCapabilities(), $like->getSupportedOptions() );
+			}
+		};
+	}
+	protected static function createModel( ModelMetadata $model, ProviderMetadata $provider ): ModelInterface {
+		return new class( $model, $provider ) extends AbstractApiBasedModel implements TextGenerationModelInterface {
+			public function generateTextResult( array $prompt ): GenerativeAiResult {
+				Codex_Fixture_Other_Provider::$askers[] = get_current_user_id();
+				$reply = new ModelMessage( [ new MessagePart( '{"toxicity_score":0.2,"value_score":0.7,"sentiment":"neutral"}' ) ] );
+				return new GenerativeAiResult( wp_generate_uuid4(), [ new Candidate( $reply, FinishReasonEnum::stop() ) ],
+					new TokenUsage( 1, 1, 2 ), $this->providerMetadata(), $this->metadata() );
+			}
+		};
+	}
+}
+
+// Codex always asks OpenAI for strict output. OpenAI then refuses a schema whose
+// objects are not all closed, or whose properties are not all required.
+$strict = static function ( array $schema ) use ( &$strict ): bool {
+	if ( isset( $schema['properties'] ) && ( false !== ( $schema['additionalProperties'] ?? null )
+		|| array_diff( array_keys( $schema['properties'] ), $schema['required'] ?? [] ) ) ) {
+		return false;
+	}
+	foreach ( array_merge( $schema['properties'] ?? [], $schema['anyOf'] ?? [], array_filter( [ $schema['items'] ?? null ] ) ) as $part ) {
+		if ( ! $strict( $part ) ) {
+			return false;
+		}
+	}
+	return true;
+};
+$schemas = [];
 
 $content = str_repeat( 'In spring, volunteers repair the paths near the lake and plant native grasses. ', 6 );
 $post    = wp_insert_post( [ 'post_title' => 'Trail report', 'post_content' => $content, 'post_status' => 'draft' ], true );
@@ -90,6 +158,9 @@ foreach ( $cases as $name => [ $input, $answer ] ) {
 	$result = $invoke( $name, $input );
 	$body   = end( $requests );
 	$image  = 'image-generation' === $name;
+	if ( isset( $body['responseFormat']['schema'] ) ) {
+		$schemas[ $name ] = $strict( $body['responseFormat']['schema'] );
+	}
 
 	// Compare the consumer's parsed response, including its field mapping and filtering.
 	switch ( $name ) {
@@ -133,6 +204,10 @@ foreach ( $cases as $name => [ $input, $answer ] ) {
 	$check( $ok && $before + 1 === count( $requests ) && ( $image ? 'image' : 'text' ) === $body['_kind']
 		&& ( $image || $body['model'] === $model ), "ai/$name returns the parsed fixture after one Codex request." );
 }
+
+$refused = array_keys( $schemas, false, true );
+$check( isset( $schemas['content-gap-suggestions'] ) && ! $refused, 'OpenAI strict output accepts the ' . count( $schemas ) . ' schemas sent by '
+	. implode( ', ', array_keys( $schemas ) ) . '. Refused: ' . ( implode( ', ', $refused ) ?: 'none' ) . '.' );
 
 $before = count( $requests );
 $image  = $invoke( 'image-import', [
@@ -259,6 +334,32 @@ $site    = $rest( 'workspace/messages', [ 'scope' => 'site', 'message' => 'Read 
 $check( 'prompt_invalid_argument' === $general['code'] && 'model_unavailable' === $site['status']
 	&& 'no_function_calling' === $site['reason'] && 0 === $site['rounds'] && $before + 1 === count( $requests ),
 	'Workspace general and site chat remain unavailable with only Codex connected.' );
+
+// Most people who comment have no Codex account. Codex refuses them, so it must
+// leave their comments to another provider without a request or a log row.
+$registry = AiClient::defaultRegistry();
+Codex_Fixture_Other_Provider::$like = $registry->getProviderModel( 'codex', $model )->metadata();
+$registry->registerProvider( Codex_Fixture_Other_Provider::class );
+add_filter( 'wpai_preferred_text_models', static function ( array $models ): array {
+	return array_merge( $models, [ [ 'fixture-other', 'other-model' ] ] );
+} );
+$moderate = static function ( int $user ) use ( $post ): string {
+	wp_set_current_user( $user );
+	$id = wp_insert_comment( [ 'user_id' => $user, 'comment_post_ID' => $post, 'comment_content' => 'A lovely walk.', 'comment_approved' => 1 ] );
+	return (string) get_comment_meta( $id, '_wpai_analysis_status', true ) . ' ' . get_comment_meta( $id, '_wpai_sentiment', true );
+};
+$commenter = wp_insert_user( [ 'user_login' => 'commenter', 'user_pass' => wp_generate_password(), 'role' => 'subscriber' ] );
+$before    = count( $requests );
+$answer    = [ 'toxicity_score' => 0.1, 'value_score' => 0.8, 'sentiment' => 'positive' ];
+try {
+	$outcomes = [ 'signed out' => $moderate( 0 ), 'no Codex account' => $moderate( $commenter ) ];
+	$check( [ 'complete neutral' ] === array_values( array_unique( $outcomes ) ) && [ 0, $commenter ] === Codex_Fixture_Other_Provider::$askers
+		&& $before === count( $requests ), 'Another provider checks comments from visitors and unlinked users: ' . wp_json_encode( $outcomes ) );
+	$check( 'complete positive' === $moderate( $actor ) && $before + 1 === count( $requests ) && 2 === count( Codex_Fixture_Other_Provider::$askers ),
+		'Codex still checks comments from the linked user.' );
+} finally {
+	wp_set_current_user( $actor );
+}
 
 $stored = array_slice( $rows(), $initial );
 $check( count( $stored ) === count( $requests ), 'One Codex log per request across all features.' );

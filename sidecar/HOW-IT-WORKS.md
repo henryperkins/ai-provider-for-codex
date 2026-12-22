@@ -186,7 +186,7 @@ Response shape:
 {
   "ok": true,
   "service": "codex-wp-sidecar",
-  "version": "2.1.6",
+  "version": "2.1.7",
   "codexBin": "/usr/local/bin/codex"
 }
 ```
@@ -316,7 +316,7 @@ The plugin stores that result in its own WordPress tables so it can power:
 
 #### Workflow qualification
 
-`capabilities.workflows` carries `version` (2), `runtime` (`codex`), the installed `cli` release, an opaque `sessionRevision`, `validForSeconds` (7200), a `text` map and `imageEditing` with its `imageModel`. A model appears in `text` only if the account reports it and `QUALIFIED_WORKSPACE_MODELS` lists it for that exact release. On stock 0.179.0 only `gpt-5.5` is qualified. Each entry records `workspace`, `decisions` and `hardMaxOutputTokens`. `imageEditing` is true only when the account reports image generation, `QUALIFIED_IMAGE_EDIT_VERSIONS` lists the release and the reviewed decoder is installed. On 0.179.0, `hardMaxOutputTokens` and `imageEditing` are always false. Version 1 evidence expires on upgrade and requires an account refresh.
+`capabilities.workflows` carries `version` (2), `runtime` (`codex`), the installed `cli` release, an opaque `sessionRevision`, `validForSeconds` (7200), a `text` map and `imageEditing` with its `imageModel`. `text` lists every text model the account reports. Each entry records `workspace`, `decisions` and `hardMaxOutputTokens`. `imageEditing` is true only when the account reports image generation, `QUALIFIED_IMAGE_EDIT_VERSIONS` lists the release and the reviewed decoder is installed. On 0.179.0, `hardMaxOutputTokens` and `imageEditing` are always false. Version 1 evidence expires on upgrade and requires an account refresh.
 
 The revision is `sr_` followed by 24 random URL-safe bytes. It is stored in the user's `.wp-session.json` beside a hash of the ChatGPT `userId` from `account/read` and the top-level `accountId` from `account/rateLimits/read`. If the optional workspace routing identity is present, it must agree with that account ID. Missing or conflicting identity and pending login withhold workflow evidence. Each snapshot reuses the revision while the binding matches and rotates it when the binding changes. Clearing the session cancels a pending login helper and removes the revision. Workspace and edit requests must present the current revision. WordPress treats the evidence as valid for the shorter of `validForSeconds` and the connection's expiry. The sidecar checks the actual executable's exact stable version on each capability read and private submission; prerelease and custom version suffixes are unqualified.
 
@@ -396,11 +396,11 @@ Behavior:
 
 1. Reads the body with the private reader: one exact `Content-Length`, no `Transfer-Encoding`, at most 8 MiB, strict JSON. Input text is limited to 1 MiB.
 2. Rejects with `409 auth_required` if `auth.json` is missing.
-3. Refuses with `409 workspace_unavailable` before any app-server starts when the model is not qualified for the installed release, or when `required` is requested and the release cannot enforce the output maximum.
+3. Refuses with `409 workspace_unavailable` before any app-server starts when the installed CLI is not an identified stable release, or when `required` is requested and the release cannot enforce the output maximum.
 4. In a preflight session, reads the account, rate limits and model list. Refuses with `409 session_revision_mismatch` if the revision no longer matches, or `409 workspace_unavailable` if the account no longer reports the model.
-5. Starts a generation session with the same checked executable. For the qualified model on stock 0.179.0, `tool_mode` may be unset (the CLI omits that optional field in its serialized catalog) or `direct`. The sidecar explicitly sets `tool_mode: direct` for the Workspace generation process and refuses catalog entries selecting another mode. The generation process must see the same account/workspace binding as the preflight process. It creates an ephemeral thread with the generation policy, image generation disabled, the selected model and the system instruction as developer instructions, then requires the policy and model echo.
+5. Starts a generation session with the same checked executable. The model keeps the tool mode Codex reports, as in text generation. The generation process must see the same account/workspace binding as the preflight process. It creates an ephemeral thread with the generation policy, image generation disabled, the selected model and the system instruction as developer instructions, then requires the policy and model echo.
 6. Rechecks the CLI's exact version and starts one turn with the input. A Site `responseFormat` becomes `outputSchema`.
-7. Accepts only the item types `agentMessage`, `contextCompaction`, `plan`, `reasoning` and `userMessage`, and exactly one final agent message. Any other item, including a tool call, fails the round with `502 workspace_generation_failed`. On deadline expiry it attempts `turn/interrupt` and returns 504.
+7. Accepts only the item types `agentMessage`, `contextCompaction`, `plan`, `reasoning` and `userMessage`, plus Codex's own `list_mcp_resources` and `list_mcp_resource_templates` calls, which a code tool can make by itself. Any other item, including any other tool call, fails the round with `502 workspace_generation_failed`. The reply is the one message Codex labels final, or the last message if none is labelled. On deadline expiry it attempts `turn/interrupt` and returns 504.
 8. Reads the account again and rechecks the revision.
 9. Returns at most 256 KiB of output. Site rounds must return a strict JSON decision object. Private sessions drain child stderr without retaining its content or sending it to the journal; HTTP errors expose only fixed messages and allowlisted error codes.
 
@@ -443,6 +443,8 @@ the sidecar converts that to Codex `turn/start` payload field:
   "outputSchema": { "...": "..." }
 }
 ```
+
+The sidecar passes the schema on unchanged. Codex always asks OpenAI for strict output, which refuses a schema unless every object sets `additionalProperties` to `false` and requires all its properties. The plugin sets `additionalProperties` where the caller left it out.
 
 If the final text looks like JSON, the sidecar also attempts `json.loads()` and returns the parsed object as `structuredOutput`.
 

@@ -459,6 +459,49 @@ namespace {
 		codex_assert( [ 'type' => 'json_schema', 'schema' => $schema ] === codex_capture()['body']['responseFormat'], 'JSON schema was changed or lost' );
 		codex_assert( '{"answer":"fixture"}' === $result->toText(), 'schema-constrained response was not returned' );
 	} );
+	// Codex asks OpenAI for strict output, which refuses any object that does not
+	// say it is closed. WordPress AI 1.6.0 sends this shape for content gaps.
+	codex_case( 'JSON schema objects left open by the caller are closed', static function (): void {
+		$item   = [ 'type' => 'object', 'properties' => [ 'title' => [ 'type' => 'string' ], 'outline' => [ 'type' => 'string' ] ], 'required' => [ 'title', 'outline' ] ];
+		$schema = [ 'type' => 'object', 'properties' => [ 'suggestions' => [ 'type' => 'array', 'items' => $item ] ], 'required' => [ 'suggestions' ] ];
+		$closed = $schema + [ 'additionalProperties' => false ];
+		$closed['properties']['suggestions']['items'] = $item + [ 'additionalProperties' => false ];
+		AiClient::prompt( 'fixture' )->usingProvider( 'codex' )->asJsonResponse( $schema )->generateTextResult();
+		codex_assert( $closed === codex_capture()['body']['responseFormat']['schema'], 'an open object reached the runtime, or something else changed' );
+	} );
+	codex_case( 'nested JSON schema objects are closed wherever they appear', static function (): void {
+		$build = static function ( array $object ): array {
+			return [
+				'type'                 => 'object',
+				'properties'           => [
+					'list'       => [ 'type' => 'array', 'items' => $object ],
+					'choice'     => [ 'anyOf' => [ $object, [ 'type' => 'null' ] ] ],
+					// Properties may share a keyword's name.
+					'properties' => $object,
+					'items'      => [ 'type' => 'string' ],
+				],
+				'required'             => [ 'list', 'choice', 'properties', 'items' ],
+				'additionalProperties' => false,
+				'$defs'                => [ 'named' => $object ],
+				'definitions'          => [ 'older' => $object ],
+			];
+		};
+		$open = [ 'type' => 'object', 'properties' => [ 'a' => [ 'type' => 'string' ] ], 'required' => [ 'a' ] ];
+		AiClient::prompt( 'fixture' )->usingProvider( 'codex' )->asJsonResponse( $build( $open ) )->generateTextResult();
+		codex_assert( $build( $open + [ 'additionalProperties' => false ] ) === codex_capture()['body']['responseFormat']['schema'], 'a nested object was missed or something else changed' );
+	} );
+	codex_case( 'closing JSON schema objects keeps the choices the caller made', static function (): void {
+		$schema = [
+			'type'                 => 'object',
+			'properties'           => [
+				'any'   => [ 'type' => 'object' ],
+				'extra' => [ 'type' => 'object', 'properties' => [ 'a' => [ 'type' => 'string' ] ], 'additionalProperties' => true ],
+			],
+			'additionalProperties' => [ 'type' => 'string' ],
+		];
+		AiClient::prompt( 'fixture' )->usingProvider( 'codex' )->asJsonResponse( $schema )->generateTextResult();
+		codex_assert( $schema === codex_capture()['body']['responseFormat']['schema'], 'an explicit choice or a free-form object was changed' );
+	} );
 	foreach ( [ 'max', 'ultra' ] as $effort ) {
 		codex_case( 'advertised ' . $effort . ' reasoning effort reaches runtime', static function () use ( $effort ): void {
 			$config = new ModelConfig();
